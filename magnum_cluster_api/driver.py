@@ -47,18 +47,47 @@ class BaseDriver(driver.Driver):
     needs_trust = False
 
     def __init__(self):
-        self.k8s_api = clients.get_pykube_api()
-        self.rust_driver = utils.offload_blocking_calls(
-            magnum_cluster_api.Driver("magnum-system")
-        )
+        self._k8s_api = None
+        self._rust_driver = None
+
+    @property
+    def k8s_api(self):
+        if getattr(self, "_k8s_api", None) is None:
+            self._k8s_api = clients.get_pykube_api()
+        return self._k8s_api
+
+    @k8s_api.setter
+    def k8s_api(self, value):
+        self._k8s_api = value
+
+    @property
+    def rust_driver(self):
+        if getattr(self, "_rust_driver", None) is None:
+            self._rust_driver = utils.tpool_wrap(
+                magnum_cluster_api.Driver("magnum-system")
+            )
+        return self._rust_driver
+
+    @rust_driver.setter
+    def rust_driver(self, value):
+        self._rust_driver = value
 
     @property
     def kube_client(self):
         if not hasattr(self, "_kube_client"):
-            self._kube_client = utils.offload_blocking_calls(
-                magnum_cluster_api.KubeClient()
-            )
+            self._kube_client = utils.tpool_wrap(magnum_cluster_api.KubeClient())
         return self._kube_client
+
+    def _clear_empty_failure_domains(self, cluster: magnum_objects.Cluster):
+        """
+        Remove `failureDomain: ""` from the Cluster API objects of a cluster.
+
+        Clusters created by older releases carry it, and Cluster API v1.10+
+        rejects it. On management clusters without CRD validation ratcheting
+        (Kubernetes < 1.30) every update to those objects fails until it is
+        removed, so call this before reading or updating them.
+        """
+        self.rust_driver.clear_empty_failure_domains(cluster.stack_id)
 
     def create_cluster(
         self, context, cluster: magnum_objects.Cluster, cluster_create_timeout: int
@@ -69,14 +98,14 @@ class BaseDriver(driver.Driver):
         This method is called asynchonously by the Magnum API, therefore it will not be
         blocking the Magnum API.
         """
+        utils.validate_cluster(context, cluster)
+
         # NOTE(mnaser): We want to set the `stack_id` as early as possible to
         #               make sure we can use it in the cluster creation.
         cluster.stack_id = utils.generate_cluster_api_name(self.k8s_api)
         cluster.save()
 
         self.rust_driver.create_cluster(cluster)
-
-        utils.validate_cluster(context, cluster)
 
         return self._create_cluster(context, cluster)
 
@@ -224,7 +253,8 @@ class BaseDriver(driver.Driver):
 
             capi_cluster.reload()
             status_map = {
-                c["type"]: c["status"] for c in capi_cluster.obj["status"]["conditions"]
+                c["type"]: c["status"]
+                for c in capi_cluster.obj.get("status", {}).get("conditions", [])
             }
 
             for condition in ("ControlPlaneReady", "InfrastructureReady", "Ready"):
@@ -341,6 +371,7 @@ class BaseDriver(driver.Driver):
         blocking the Magnum API.
         """
         utils.validate_cluster(context, cluster)
+        self._clear_empty_failure_domains(cluster)
 
         if nodes_to_remove:
             machines = objects.Machine.objects(self.k8s_api).filter(
@@ -397,6 +428,9 @@ class BaseDriver(driver.Driver):
         #              The Magnum Cluster API does not have this limitation in this case
         #              we ignore the `nodegroup` parameter and upgrade the entire cluster
         #              at once.
+        utils.validate_kube_tag(cluster_template.labels)
+        utils.validate_network_driver(cluster_template.network_driver)
+
         cluster.cluster_template_id = cluster_template.uuid
         cluster.labels["kube_tag"] = cluster_template.labels["kube_tag"]
 
@@ -409,6 +443,7 @@ class BaseDriver(driver.Driver):
         # NOTE(mnaser): We run a full apply on the cluster regardless of the changes, since
         #               the expectation is that running an upgrade operation will change
         #               the cluster in some way.
+        self._clear_empty_failure_domains(cluster)
         self.rust_driver.upgrade_cluster(cluster)
         resources.apply_cluster_from_magnum_cluster(
             context, self.kube_client, self.k8s_api, cluster
@@ -444,7 +479,8 @@ class BaseDriver(driver.Driver):
         #               https://github.com/kubernetes-sigs/cluster-api-provider-openstack/pull/990
         utils.delete_loadbalancers(context, cluster)
 
-        self.rust_driver.delete_cluster(cluster)
+        if (cluster.labels or {}).get("kube_tag"):
+            self.rust_driver.delete_cluster(cluster)
         resources.Cluster(
             context,
             self.kube_client,
@@ -458,6 +494,54 @@ class BaseDriver(driver.Driver):
     def validate_master_resize(self, node_count):
         if node_count % 2 == 0 or node_count < 1:
             raise magnum_exception.MasterNGSizeInvalid(requested_size=node_count)
+
+    def validate_cluster_template_create(
+        self, context, cluster_template: magnum_objects.ClusterTemplate
+    ):
+        utils.validate_network_driver(cluster_template.network_driver)
+        utils.validate_kube_tag(cluster_template.labels, required=False)
+
+    def validate_cluster_template_update(
+        self,
+        context,
+        cluster_template: magnum_objects.ClusterTemplate,
+        changed_fields: set[str],
+    ):
+        driver_changed = bool(
+            changed_fields & {"driver", "server_type", "cluster_distro", "coe"}
+        )
+        if driver_changed or "network_driver" in changed_fields:
+            utils.validate_network_driver(cluster_template.network_driver)
+        if driver_changed or "labels" in changed_fields:
+            utils.validate_kube_tag(cluster_template.labels, required=False)
+
+    def validate_cluster_create(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        master_count: int | None = None,
+        node_count: int | None = None,
+    ):
+        utils.validate_cluster(context, cluster, master_count=master_count)
+
+    def validate_cluster_upgrade(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        cluster_template: magnum_objects.ClusterTemplate,
+        max_batch_size,
+        nodegroup: magnum_objects.NodeGroup,
+    ):
+        utils.validate_kube_tag(cluster_template.labels)
+        utils.validate_network_driver(cluster_template.network_driver)
+
+    def validate_nodegroup_create(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        nodegroup: magnum_objects.NodeGroup,
+    ):
+        utils.validate_nodegroup(nodegroup)
 
     @cluster_lock_wrapper
     def create_nodegroup(
@@ -479,6 +563,7 @@ class BaseDriver(driver.Driver):
         utils.ensure_worker_server_group(
             ctx=context, cluster=cluster, node_group=nodegroup
         )
+        self._clear_empty_failure_domains(cluster)
 
         cluster_resource = objects.Cluster.for_magnum_cluster(self.k8s_api, cluster)
         cluster_resource.obj["spec"]["topology"]["workers"][
@@ -615,6 +700,7 @@ class BaseDriver(driver.Driver):
         This method is called asynchonously by the Magnum API, therefore it will not be
         blocking the Magnum API.
         """
+        self._clear_empty_failure_domains(cluster)
         self._update_nodegroup(context, cluster, nodegroup)
 
     def _update_nodegroup(
@@ -641,14 +727,6 @@ class BaseDriver(driver.Driver):
             utils.ensure_worker_server_group(
                 ctx=context, cluster=cluster, node_group=nodegroup
             )
-
-            # Migrate failureDomain fields to fix Cluster API v1.10+ validation issues
-            # This handles the case where empty string failureDomain values are no longer allowed
-            # Order: MachineSet → Cluster → MachineDeployment
-            resources.migrate_machineset_failure_domain(
-                context, cluster, nodegroup, self.k8s_api
-            )
-            resources.migrate_cluster_failure_domain(nodegroup, cluster_resource)
 
             current_md_spec = cluster_resource.get_machine_deployment_spec(
                 nodegroup.name
@@ -698,6 +776,7 @@ class BaseDriver(driver.Driver):
         nodegroup.status = fields.ClusterStatus.DELETE_IN_PROGRESS
         nodegroup.save()
 
+        self._clear_empty_failure_domains(cluster)
         cluster_resource = objects.Cluster.for_magnum_cluster(self.k8s_api, cluster)
 
         try:

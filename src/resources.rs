@@ -283,6 +283,7 @@ pub mod fixtures {
             .etcd_volume_type("".into())
             .availability_zone("az1".into())
             .admission_control_list("NodeRestriction".into())
+            .enable_kubelet_serving_certificate_verification(false)
             .build()
     }
 }
@@ -320,7 +321,7 @@ mod tests {
         let values = default_values();
         let variables: Vec<ClusterTopologyVariables> = values.into();
 
-        assert_eq!(variables.len(), 40);
+        assert_eq!(variables.len(), 41);
 
         for var in &variables {
             match var.name.as_str() {
@@ -458,6 +459,12 @@ mod tests {
                 }
                 "nodeBootstrap" => {
                     assert_eq!(var.value, json!(default_values().node_bootstrap));
+                }
+                "enableKubeletServingCertificateVerification" => {
+                    assert_eq!(
+                        var.value,
+                        json!(default_values().enable_kubelet_serving_certificate_verification)
+                    );
                 }
                 other => panic!("Unexpected field name: {}", other),
             }
