@@ -1026,9 +1026,7 @@ def test_update_cluster_status_installs_autoscaler_for_elastic_node_group(
         _node_group(mocker, "default-worker"),
         _node_group(mocker, "extra", labels=ELASTIC if elastic else {}),
     ]
-    mocker.patch.object(
-        drv, "update_cluster_control_plane_status", return_value=master
-    )
+    mocker.patch.object(drv, "update_cluster_control_plane_status", return_value=master)
     mocker.patch.object(drv, "update_nodegroups_status", return_value=workers)
     cluster = mocker.Mock(
         uuid="cluster-uuid", labels={}, status=status, nodegroups=[master, *workers]
