@@ -23,6 +23,9 @@ pub struct CloudControllerManagerValues {
     extra_volume_mounts: Vec<VolumeMount>,
 
     cluster: CloudControllerManagerClusterValues,
+
+    #[serde(rename = "nodeSelector")]
+    node_selector: BTreeMap<String, Option<String>>,
 }
 
 impl ClusterAddonValues for CloudControllerManagerValues {
@@ -73,6 +76,14 @@ impl TryFrom<magnum::Cluster> for CloudControllerManagerValues {
 
     fn try_from(cluster: magnum::Cluster) -> Result<Self, ClusterAddonValuesError> {
         let values = Self::defaults()?;
+
+        // A hosted control plane has no nodes to run on, so this runs on the
+        // workers. Helm merges the values with those of the chart, and only
+        // a null removes the selector that the chart has.
+        let mut node_selector = values.node_selector;
+        if cluster.labels.is_control_plane_hosted() {
+            node_selector.values_mut().for_each(|value| *value = None);
+        }
 
         let image = DockerImage::parse(&values.image.repository)?;
         let values = Self::builder()
@@ -127,6 +138,7 @@ impl TryFrom<magnum::Cluster> for CloudControllerManagerValues {
                     .name(cluster.uuid)
                     .build(),
             )
+            .node_selector(node_selector)
             .build();
 
         Ok(values)
@@ -186,6 +198,7 @@ impl ClusterAddon for Addon {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     #[test]
     fn test_occm_values_for_cluster_without_custom_registry() {
@@ -289,6 +302,38 @@ mod tests {
             ]
         );
         assert_eq!(values.cluster.name, cluster.uuid,);
+    }
+
+    #[rstest]
+    #[case("kubeadm", true)]
+    #[case("kamaji", false)]
+    fn test_manifest_node_selector(#[case] provider: &str, #[case] expected: bool) {
+        let cluster = magnum::Cluster {
+            uuid: "sample-uuid".to_string(),
+            labels: magnum::ClusterLabels::builder()
+                .control_plane_provider(provider.to_string())
+                .build(),
+            stack_id: "kube-abcde".to_string().into(),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: "cilium".to_string(),
+            },
+            ..Default::default()
+        };
+
+        let manifests = Addon::new(cluster).manifests().unwrap();
+        let daemon_set = serde_yaml::Deserializer::from_str(
+            manifests.get("cloud-controller-manager.yaml").unwrap(),
+        )
+        .map(|document| serde_yaml::Value::deserialize(document).unwrap())
+        .find(|document| document["kind"] == "DaemonSet")
+        .expect("no DaemonSet in the manifest");
+
+        assert_eq!(
+            daemon_set["spec"]["template"]["spec"]["nodeSelector"]
+                .get("node-role.kubernetes.io/control-plane")
+                .is_some(),
+            expected
+        );
     }
 
     #[test]

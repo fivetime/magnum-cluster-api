@@ -3,6 +3,7 @@
 pub mod clusterclasses;
 pub mod clusterresourcesets;
 pub mod clusters;
+pub mod kamajicontrolplanes;
 pub mod kubeadmconfigtemplates;
 pub mod kubeadmcontrolplane;
 pub mod kubeadmcontrolplanetemplates;

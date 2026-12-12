@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod test;
+pub(crate) mod test;
 
 use crate::cluster_api::{
     clusterclasses::{ClusterClassPatches, ClusterClassVariables, ClusterClassVariablesSchema},

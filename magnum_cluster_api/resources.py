@@ -203,7 +203,10 @@ class ClusterServerGroups:
 
     def apply(self):
         # Create a server group for controlplane
-        utils.ensure_controlplane_server_group(ctx=self.context, cluster=self.cluster)
+        if not utils.is_control_plane_hosted(self.cluster):
+            utils.ensure_controlplane_server_group(
+                ctx=self.context, cluster=self.cluster
+            )
 
         # Create a server group per a nodegroup
         for ng in self.cluster.nodegroups:
@@ -464,9 +467,9 @@ class CloudProviderClusterResourcesSecret(ClusterBase):
             # StorageClass" to "a StorageClass whose PVCs never bind".
             def _needs_share_network(share_type):
                 specs = getattr(share_type, "extra_specs", None) or {}
-                return str(
-                    specs.get("driver_handles_share_servers", "")
-                ).lower() == "true"
+                return (
+                    str(specs.get("driver_handles_share_servers", "")).lower() == "true"
+                )
 
             usable_share_types = [
                 st
@@ -483,8 +486,7 @@ class CloudProviderClusterResourcesSecret(ClusterBase):
                             "allowVolumeExpansion": True,
                             "kind": objects.StorageClass.kind,
                             "metadata": {
-                                "name": "share-%s"
-                                % utils.convert_to_rfc1123(st.name),
+                                "name": "share-%s" % utils.convert_to_rfc1123(st.name),
                             },
                             "provisioner": "nfs.manila.csi.openstack.org",
                             "parameters": {
@@ -613,7 +615,7 @@ class LegacyClusterResourcesSecret(ClusterBase):
             }
 
         osc = clients.get_openstack_api(self.context)
-        if utils.get_cluster_label_as_bool(self.cluster, "keystone_auth_enabled", True):
+        if utils.get_keystone_auth_enabled(self.cluster):
             auth_url = osc.url_for(
                 service_type="identity",
                 interface="public",
@@ -744,6 +746,19 @@ class ApiCertificateAuthoritySecret(CertificateAuthoritySecret):
         return cert_manager_handlers.get_cluster_ca_certificate(
             self.cluster, self.context, "kubernetes"
         )
+
+    def get_object(self) -> dict:
+        resource = super().get_object()
+
+        # NOTE: Kamaji stores the authority of a control plane under this name as
+        #       well, but with these keys. It takes over the secret that exists,
+        #       so that it accepts the credentials that Magnum signs.
+        if utils.is_control_plane_hosted(self.cluster):
+            data = resource["stringData"]
+            data["ca.crt"] = data["tls.crt"]
+            data["ca.key"] = data["tls.key"]
+
+        return resource
 
 
 class EtcdCertificateAuthoritySecret(CertificateAuthoritySecret):
@@ -1113,8 +1128,26 @@ class Cluster(ClusterBase):
         worker_flavor = utils.lookup_flavor(osc, self.cluster.flavor_id)
         image = utils.lookup_image(osc, self.cluster.default_ng_master.image_id)
 
+        hosted = utils.is_control_plane_hosted(self.cluster)
+        control_plane: dict = {
+            "metadata": {
+                "labels": {
+                    "node-role.kubernetes.io/master": "",
+                }
+            },
+            "replicas": self.cluster.master_count,
+        }
+        # NOTE: Cluster API refuses health checks for a control plane without
+        #       machines.
+        if not hosted:
+            control_plane["machineHealthCheck"] = {
+                "enable": utils.get_auto_healing_enabled(self.cluster)
+            }
+
         variables = {
-            "apiServerLoadBalancer": {"enabled": self.cluster.master_lb_enabled},
+            "apiServerLoadBalancer": {
+                "enabled": self.cluster.master_lb_enabled and not hosted
+            },
         }
         variables = self.rust_driver.resolve_immutable_fields(
             self.cluster.stack_id, dict(self.cluster.labels), variables
@@ -1141,19 +1174,13 @@ class Cluster(ClusterBase):
                     },
                 },
                 "topology": {
-                    "class": magnum_cluster_api.CLUSTER_CLASS_NAME,
+                    "class": (
+                        magnum_cluster_api.KAMAJI_CLUSTER_CLASS_NAME
+                        if hosted
+                        else magnum_cluster_api.CLUSTER_CLASS_NAME
+                    ),
                     "version": utils.get_kube_tag(self.cluster),
-                    "controlPlane": {
-                        "metadata": {
-                            "labels": {
-                                "node-role.kubernetes.io/master": "",
-                            }
-                        },
-                        "replicas": self.cluster.master_count,
-                        "machineHealthCheck": {
-                            "enable": utils.get_auto_healing_enabled(self.cluster)
-                        },
-                    },
+                    "controlPlane": control_plane,
                     "workers": {
                         "machineDeployments": generate_machine_deployments_for_cluster(
                             self.context, self.cluster
@@ -1429,9 +1456,7 @@ class Cluster(ClusterBase):
                         },
                         {
                             "name": "enableKeystoneAuth",
-                            "value": utils.get_cluster_label_as_bool(
-                                self.cluster, "keystone_auth_enabled", True
-                            ),
+                            "value": utils.get_keystone_auth_enabled(self.cluster),
                         },
                         {
                             "name": "enableKubeletServingCertificateVerification",
@@ -1451,8 +1476,12 @@ class Cluster(ClusterBase):
                         #              Override this for node groups via  MachineDeployment-level variable.
                         {
                             "name": "serverGroupId",
-                            "value": utils.ensure_controlplane_server_group(
-                                ctx=self.context, cluster=self.cluster
+                            "value": (
+                                ""
+                                if hosted
+                                else utils.ensure_controlplane_server_group(
+                                    ctx=self.context, cluster=self.cluster
+                                )
                             ),
                         },
                         # NOTE(oleks): Set cluster-level variable using cluster label for controlplane.
@@ -1467,6 +1496,16 @@ class Cluster(ClusterBase):
                             "name": "admissionControlList",
                             "value": self._get_admission_control_list(),
                         },
+                        *(
+                            [
+                                {
+                                    "name": "hostedControlPlane",
+                                    "value": utils.get_hosted_control_plane_config(),
+                                }
+                            ]
+                            if hosted
+                            else []
+                        ),
                     ],
                 },
             },
@@ -1497,10 +1536,15 @@ def apply_cluster_from_magnum_cluster(
         ClusterAutoscalerHelmRelease(api, cluster).apply()
 
 
-def get_kubeadm_control_plane(
+def get_control_plane(
     api: pykube.HTTPClient, cluster: magnum_objects.Cluster
-) -> typing.Optional[objects.KubeadmControlPlane]:
-    kcps = objects.KubeadmControlPlane.objects(api, namespace="magnum-system").filter(
+) -> typing.Optional[objects.KubeadmControlPlane | objects.KamajiControlPlane]:
+    control_plane = (
+        objects.KamajiControlPlane
+        if utils.is_control_plane_hosted(cluster)
+        else objects.KubeadmControlPlane
+    )
+    kcps = control_plane.objects(api, namespace="magnum-system").filter(
         selector={
             "cluster.x-k8s.io/cluster-name": cluster.stack_id,
         },

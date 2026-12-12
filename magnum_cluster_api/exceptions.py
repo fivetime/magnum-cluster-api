@@ -84,6 +84,27 @@ class InvalidKubeTag(exception.InvalidParameterValue):
     )
 
 
+class InvalidControlPlaneProvider(exception.InvalidParameterValue):
+    message = _(
+        "Invalid 'control_plane_provider' label. "
+        "Got '%(provider)s'; expected 'kubeadm' or 'kamaji'."
+    )
+
+
+class HostedControlPlaneDisabled(exception.InvalidParameterValue):
+    message = _("Hosted control planes are not enabled in this cloud.")
+
+
+class UnsupportedHostedControlPlaneLabel(exception.InvalidParameterValue):
+    message = _("Label '%(label)s' is not supported with a hosted control plane.")
+
+
+class UnsupportedHostedControlPlaneVersion(exception.InvalidParameterValue):
+    message = _(
+        "Hosted control planes support Kubernetes up to %(maximum)s, got %(kube_tag)s."
+    )
+
+
 class MachineInvalidName(exception.InvalidName):
     message = _("Expected a lowercase RFC 1123 subdomain name, got %(name)s.")
 

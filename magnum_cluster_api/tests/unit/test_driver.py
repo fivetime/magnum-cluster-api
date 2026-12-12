@@ -962,19 +962,23 @@ def test_update_cluster_control_plane_status_waits_for_every_node(
         "magnum_cluster_api.objects.Cluster.for_magnum_cluster_or_none"
     ).return_value.obj = {"spec": {"topology": {"version": "v1.37.3"}}}
     mocker.patch(
-        "magnum_cluster_api.resources.get_kubeadm_control_plane"
-    ).return_value.obj = {
-        "metadata": {"generation": 1},
-        "spec": {"version": version},
-        "status": {
-            "observedGeneration": 1,
-            "ready": True,
-            "replicas": 3,
-            "updatedReplicas": 3,
-            "readyReplicas": 3,
-            **status,
-        },
-    }
+        "magnum_cluster_api.resources.get_control_plane",
+        return_value=objects.KubeadmControlPlane(
+            None,
+            {
+                "metadata": {"generation": 1},
+                "spec": {"version": version},
+                "status": {
+                    "observedGeneration": 1,
+                    "ready": True,
+                    "replicas": 3,
+                    "updatedReplicas": 3,
+                    "readyReplicas": 3,
+                    **status,
+                },
+            },
+        ),
+    )
 
     ubuntu_driver.update_cluster_control_plane_status(context, cluster)
 

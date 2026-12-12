@@ -48,6 +48,79 @@ Options under this group are used for auto scaling.
     **Type**: `string`
     **Default value**: `$image_repository/cluster-autoscaler:v1.27.2`
 
+## kamaji
+Options under this group are used for control planes that Kamaji hosts, see
+[Hosted control planes](../admin/hosted-control-planes.md).
+
+`enabled`
+
+:   Allow clusters with the label `control_plane_provider=kamaji`.
+    **Type**: `boolean`
+    **Default value**: `False`
+
+`max_kubernetes_version`
+
+:   Newest Kubernetes minor version that the installed Kamaji supports, such as
+    `v1.36`. Clusters that ask for a newer one are refused. No limit when unset.
+    **Type**: `string`
+
+`datastore`
+
+:   Kamaji DataStore that holds the state of the clusters.
+    **Type**: `string`
+    **Default value**: `default`
+
+`service_labels`
+
+:   Labels of the load balancer service of each control plane.
+    **Type**: `dict`
+
+`service_annotations`
+
+:   Annotations of the load balancer service of each control plane.
+    **Type**: `dict`
+
+`node_selector`
+
+:   Nodes of the management cluster that run the control planes.
+    **Type**: `dict`
+
+`api_server_requests`
+
+:   Resource requests of each kube-apiserver.
+    **Type**: `dict`
+    **Default value**: `cpu:100m,memory:512Mi`
+
+`api_server_limits`
+
+:   Resource limits of each kube-apiserver.
+    **Type**: `dict`
+    **Default value**: `cpu:2,memory:2Gi`
+
+`controller_manager_requests`
+
+:   Resource requests of each kube-controller-manager.
+    **Type**: `dict`
+    **Default value**: `cpu:50m,memory:128Mi`
+
+`controller_manager_limits`
+
+:   Resource limits of each kube-controller-manager.
+    **Type**: `dict`
+    **Default value**: `cpu:1,memory:1Gi`
+
+`scheduler_requests`
+
+:   Resource requests of each kube-scheduler.
+    **Type**: `dict`
+    **Default value**: `cpu:20m,memory:64Mi`
+
+`scheduler_limits`
+
+:   Resource limits of each kube-scheduler.
+    **Type**: `dict`
+    **Default value**: `cpu:500m,memory:512Mi`
+
 ## manila_client
 Options under this group are used for configuring Manila client.
 

@@ -6,6 +6,7 @@ mod driver;
 mod failure_domains;
 mod features;
 pub mod immutable_fields;
+mod kamaji;
 mod logging;
 mod magnum;
 mod monitor;
@@ -28,6 +29,10 @@ fn magnum_cluster_api(m: &Bound<'_, PyModule>) -> PyResult<()> {
     logging::init();
 
     m.add("CLUSTER_CLASS_NAME", CLUSTER_CLASS_NAME.as_str())?;
+    m.add(
+        "KAMAJI_CLUSTER_CLASS_NAME",
+        kamaji::CLUSTER_CLASS_NAME.as_str(),
+    )?;
     m.add_class::<client::KubeClient>()?;
     m.add_class::<driver::Driver>()?;
     m.add_class::<monitor::Monitor>()?;

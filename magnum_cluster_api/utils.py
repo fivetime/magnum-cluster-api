@@ -357,8 +357,53 @@ def get_cluster_container_infra_prefix(cluster: magnum_objects.Cluster) -> str:
     return cluster.labels.get("container_infra_prefix", "")
 
 
+def get_control_plane_provider(labels: dict | None) -> str:
+    """Get what runs the control plane, ``kubeadm`` unless a label says otherwise."""
+    return (labels or {}).get("control_plane_provider", "kubeadm")
+
+
+def is_control_plane_hosted(cluster: magnum_objects.Cluster) -> bool:
+    """Whether the control plane runs on the management cluster, without nodes."""
+    return get_control_plane_provider(cluster.labels) == "kamaji"
+
+
+def get_keystone_auth_enabled(cluster: magnum_objects.Cluster) -> bool:
+    """
+    Whether the API server accepts Keystone tokens.
+
+    The webhook that checks them runs on the control plane nodes, so there is
+    none for a hosted control plane.
+    """
+    return not is_control_plane_hosted(cluster) and get_cluster_label_as_bool(
+        cluster, "keystone_auth_enabled", True
+    )
+
+
+def get_hosted_control_plane_config() -> dict:
+    """Get the value of the ``hostedControlPlane`` variable of the ClusterClass."""
+
+    def resources(component: str) -> dict:
+        return {
+            "requests": dict(CONF.kamaji[f"{component}_requests"]),
+            "limits": dict(CONF.kamaji[f"{component}_limits"]),
+        }
+
+    return {
+        "dataStoreName": CONF.kamaji.datastore,
+        "serviceLabels": dict(CONF.kamaji.service_labels),
+        "serviceAnnotations": dict(CONF.kamaji.service_annotations),
+        "nodeSelector": dict(CONF.kamaji.node_selector),
+        "apiServerResources": resources("api_server"),
+        "controllerManagerResources": resources("controller_manager"),
+        "schedulerResources": resources("scheduler"),
+    }
+
+
 def get_cluster_floating_ip_disabled(cluster: magnum_objects.Cluster) -> bool:
-    return not get_cluster_label_as_bool(cluster, "master_lb_floating_ip_enabled", True)
+    # A hosted control plane has no port in the network of the cluster.
+    return is_control_plane_hosted(cluster) or not get_cluster_label_as_bool(
+        cluster, "master_lb_floating_ip_enabled", True
+    )
 
 
 def generate_containerd_config(
@@ -633,6 +678,50 @@ def validate_kube_tag(labels: dict | None, required: bool = True) -> str | None:
     except ValueError:
         raise mcapi_exceptions.InvalidKubeTag(kube_tag=kube_tag)
     return kube_tag
+
+
+def validate_control_plane_provider(labels: dict | None, new: bool = True) -> None:
+    """
+    Validate the labels of a cluster or template that select the control plane.
+
+    :param new: whether this is for a new cluster. Existing clusters can still be
+                upgraded after the operator stopped offering hosted control planes.
+    """
+    labels = labels or {}
+    provider = get_control_plane_provider(labels)
+
+    if provider not in ("kubeadm", "kamaji"):
+        raise mcapi_exceptions.InvalidControlPlaneProvider(provider=provider)
+    if provider == "kubeadm":
+        return
+    if new and not CONF.kamaji.enabled:
+        raise mcapi_exceptions.HostedControlPlaneDisabled()
+
+    # These configure the control plane nodes or files on them.
+    for label in (
+        "audit_log_enabled",
+        "keystone_auth_enabled",
+        "kubelet_serving_cert_verification_enabled",
+    ):
+        if strutils.bool_from_string(labels.get(label, False)):
+            raise mcapi_exceptions.UnsupportedHostedControlPlaneLabel(label=label)
+    for label in ("api_server_floating_ip", "control_plane_availability_zones"):
+        if labels.get(label):
+            raise mcapi_exceptions.UnsupportedHostedControlPlaneLabel(label=label)
+    if labels.get("etcd_volume_size", "0") not in ("", "0", 0):
+        raise mcapi_exceptions.UnsupportedHostedControlPlaneLabel(
+            label="etcd_volume_size"
+        )
+
+    maximum = CONF.kamaji.max_kubernetes_version
+    kube_tag = labels.get("kube_tag")
+    if maximum and kube_tag:
+        newest = tuple(int(i) for i in maximum.lstrip("v").split(".")[:2])
+        version = semver.VersionInfo.parse(kube_tag.lstrip("v"))
+        if (version.major, version.minor) > newest:
+            raise mcapi_exceptions.UnsupportedHostedControlPlaneVersion(
+                maximum=maximum, kube_tag=kube_tag
+            )
 
 
 def validate_server_metadata(labels: dict | None) -> dict:

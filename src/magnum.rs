@@ -113,6 +113,12 @@ pub struct ClusterLabels {
     #[pyo3(default="v8.1.0".to_owned())]
     pub csi_snapshotter_tag: String,
 
+    /// What runs the control plane: "kubeadm" on virtual machines of the
+    /// cluster, or "kamaji" as pods on the management cluster.
+    #[builder(default="kubeadm".to_owned())]
+    #[pyo3(default="kubeadm".to_owned())]
+    pub control_plane_provider: String,
+
     /// The Kubernetes version to use for the cluster.
     #[builder(default="v1.30.0".to_owned())]
     pub kube_tag: String,
@@ -120,6 +126,11 @@ pub struct ClusterLabels {
 
 impl ClusterLabels {
     const DEFAULT_CLOUD_PROVIDER_TAG: &'static str = "v1.35.0";
+
+    /// Returns true if the control plane has no nodes in the cluster.
+    pub fn is_control_plane_hosted(&self) -> bool {
+        self.control_plane_provider == crate::kamaji::CONTROL_PLANE_PROVIDER
+    }
 
     /// Returns true if Cilium Hubble UI is enabled.
     /// Parses the string label value "true"/"false" to a boolean.

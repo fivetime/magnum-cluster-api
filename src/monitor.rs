@@ -1,9 +1,12 @@
 use crate::{
     clients::kubernetes,
-    cluster_api::{kubeadmcontrolplane::KubeadmControlPlane, machines::Machine},
+    cluster_api::{
+        kamajicontrolplanes::KamajiControlPlane, kubeadmcontrolplane::KubeadmControlPlane,
+        machines::Machine,
+    },
     magnum,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+use k8s_openapi::{apimachinery::pkg::apis::meta::v1::LabelSelector, NamespaceResourceScope};
 use kube::{api::ListParams, Api};
 use maplit::btreemap;
 use pyo3::{create_exception, exceptions::PyException, prelude::*, types::PyDict};
@@ -11,11 +14,11 @@ use pyo3_async_runtimes::tokio::get_runtime;
 use std::collections::HashMap;
 use thiserror::Error;
 
-trait KubeadmControlPlaneExt {
+trait ControlPlaneExt {
     fn is_ready(&self) -> bool;
 }
 
-impl KubeadmControlPlaneExt for KubeadmControlPlane {
+impl ControlPlaneExt for KubeadmControlPlane {
     fn is_ready(&self) -> bool {
         self.status
             .as_ref()
@@ -27,6 +30,12 @@ impl KubeadmControlPlaneExt for KubeadmControlPlane {
                     .map(|condition| condition.status == "True")
             })
             .unwrap_or(false)
+    }
+}
+
+impl ControlPlaneExt for KamajiControlPlane {
+    fn is_ready(&self) -> bool {
+        self.status.as_ref().is_some_and(|status| status.ready)
     }
 }
 
@@ -99,17 +108,39 @@ enum MonitorError {
     #[error("Failed to get machines: {0}")]
     GetMachines(kube::Error),
 
-    #[error("Failed to get KubeadmControlPlane: {0}")]
-    GetKubeadmControlPlane(kube::Error),
+    #[error("Failed to get control plane: {0}")]
+    GetControlPlane(kube::Error),
 
-    #[error("Failed to get find KubeadmControlPlane: {0}")]
-    NoKubeadmControlPlane(String),
+    #[error("Failed to find control plane: {0}")]
+    NoControlPlane(String),
 }
 
 impl From<MonitorError> for PyErr {
     fn from(err: MonitorError) -> PyErr {
         PyErr::new::<PyMonitorError, _>(err.to_string())
     }
+}
+
+/// Whether the control plane of the cluster is ready, or `None` without one.
+async fn control_plane_is_ready<K>(
+    client: kube::Client,
+    list_params: &ListParams,
+) -> Result<Option<bool>, kube::Error>
+where
+    K: ControlPlaneExt
+        + kube::Resource<DynamicType = (), Scope = NamespaceResourceScope>
+        + Clone
+        + std::fmt::Debug
+        + serde::de::DeserializeOwned,
+{
+    let control_planes: Api<K> = Api::namespaced(client, "magnum-system");
+
+    Ok(control_planes
+        .list(list_params)
+        .await?
+        .items
+        .first()
+        .map(ControlPlaneExt::is_ready))
 }
 
 #[pyclass]
@@ -154,31 +185,34 @@ impl Monitor {
         );
 
         let machine_api: Api<Machine> = Api::namespaced(self.client.clone(), "magnum-system");
-        let kcp_api: Api<KubeadmControlPlane> =
-            Api::namespaced(self.client.clone(), "magnum-system");
+        let client = self.client.clone();
+        let hosted = self.cluster.labels.is_control_plane_hosted();
 
-        let (machines, kcp_list) = Python::detach(py, || {
+        let (machines, control_plane) = Python::detach(py, || {
             get_runtime().block_on(async {
-                futures::join!(machine_api.list(&list_params), kcp_api.list(&list_params))
+                futures::join!(machine_api.list(&list_params), async {
+                    if hosted {
+                        control_plane_is_ready::<KamajiControlPlane>(client, &list_params).await
+                    } else {
+                        control_plane_is_ready::<KubeadmControlPlane>(client, &list_params).await
+                    }
+                })
             })
         });
 
         let machines = machines.map_err(MonitorError::GetMachines)?;
-        let kcp = kcp_list
-            .map_err(MonitorError::GetKubeadmControlPlane)?
-            .items
-            .into_iter()
-            .next()
-            .ok_or_else(|| MonitorError::NoKubeadmControlPlane(stack_id.to_string()))?;
+        let api_is_ready = control_plane
+            .map_err(MonitorError::GetControlPlane)?
+            .ok_or_else(|| MonitorError::NoControlPlane(stack_id.to_string()))?;
 
-        let is_healthy = kcp.is_ready() && machines.items.iter().all(|machine| machine.is_ready());
+        let is_healthy = api_is_ready && machines.items.iter().all(|machine| machine.is_ready());
         data.set_item(
             "health_status",
             if is_healthy { "HEALTHY" } else { "UNHEALTHY" },
         )?;
 
         let health_status_reason = machines.items.to_health_status_reason().into_pyobject(py)?;
-        health_status_reason.set_item("api", if kcp.is_ready() { "ok" } else { "nok" })?;
+        health_status_reason.set_item("api", if api_is_ready { "ok" } else { "nok" })?;
         data.set_item("health_status_reason", health_status_reason)?;
 
         Ok(data.into())

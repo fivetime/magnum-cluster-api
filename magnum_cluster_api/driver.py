@@ -99,6 +99,7 @@ class BaseDriver(driver.Driver):
         blocking the Magnum API.
         """
         utils.validate_cluster(context, cluster)
+        utils.validate_control_plane_provider(cluster.labels)
 
         # NOTE(mnaser): We want to set the `stack_id` as early as possible to
         #               make sure we can use it in the cluster creation.
@@ -134,15 +135,18 @@ class BaseDriver(driver.Driver):
         resources.ApiCertificateAuthoritySecret(
             context, self.kube_client, self.k8s_api, cluster
         ).apply()
-        resources.EtcdCertificateAuthoritySecret(
-            context, self.kube_client, self.k8s_api, cluster
-        ).apply()
-        resources.FrontProxyCertificateAuthoritySecret(
-            context, self.kube_client, self.k8s_api, cluster
-        ).apply()
-        resources.ServiceAccountCertificateAuthoritySecret(
-            context, self.kube_client, self.k8s_api, cluster
-        ).apply()
+        # NOTE: Kamaji has its own secrets for everything but the authority that
+        #       signs the credentials of the users.
+        if not utils.is_control_plane_hosted(cluster):
+            resources.EtcdCertificateAuthoritySecret(
+                context, self.kube_client, self.k8s_api, cluster
+            ).apply()
+            resources.FrontProxyCertificateAuthoritySecret(
+                context, self.kube_client, self.k8s_api, cluster
+            ).apply()
+            resources.ServiceAccountCertificateAuthoritySecret(
+                context, self.kube_client, self.k8s_api, cluster
+            ).apply()
 
         resources.apply_cluster_from_magnum_cluster(
             context,
@@ -187,18 +191,11 @@ class BaseDriver(driver.Driver):
 
     def _control_plane_spec_is_current(self, cluster, kcp) -> bool:
         """Whether the status of the control plane is about the requested spec."""
-        observed_generation = kcp.obj.get("status", {}).get("observedGeneration", 0)
-        if observed_generation < kcp.obj["metadata"]["generation"]:
-            return False
-
         capi_cluster = objects.Cluster.for_magnum_cluster_or_none(self.k8s_api, cluster)
         if capi_cluster is None:
             return False
 
-        return (
-            kcp.obj["spec"]["version"]
-            == capi_cluster.obj["spec"]["topology"]["version"]
-        )
+        return kcp.is_current(capi_cluster.obj["spec"]["topology"]["version"])
 
     def update_cluster_control_plane_status(
         self,
@@ -208,19 +205,21 @@ class BaseDriver(driver.Driver):
         nodegroup = cluster.default_ng_master
         action = nodegroup.status.split("_")[0]
 
-        kcp = resources.get_kubeadm_control_plane(self.k8s_api, cluster)
+        kcp = resources.get_control_plane(self.k8s_api, cluster)
         if kcp is None:
             return nodegroup
 
+        # NOTE: The spec of a Kamaji control plane changes during the creation,
+        #       when the provider writes the endpoint to it.
         generation = kcp.obj.get("status", {}).get("observedGeneration", 1)
-        if generation > 1:
+        if generation > 1 and not utils.is_control_plane_hosted(cluster):
             action = "UPDATE"
 
         ready = kcp.obj.get("status", {}).get("ready", False)
         ready_replicas = kcp.obj.get("status", {}).get("readyReplicas", 0)
         failure_message = kcp.obj.get("status", {}).get("failureMessage")
 
-        updated_replicas = kcp.obj.get("status", {}).get("updatedReplicas")
+        updated_replicas = kcp.updated_replicas
         replicas = kcp.obj.get("status", {}).get("replicas")
 
         if updated_replicas != replicas:
@@ -451,8 +450,7 @@ class BaseDriver(driver.Driver):
         #              The Magnum Cluster API does not have this limitation in this case
         #              we ignore the `nodegroup` parameter and upgrade the entire cluster
         #              at once.
-        utils.validate_kube_tag(cluster_template.labels)
-        utils.validate_network_driver(cluster_template.network_driver)
+        self._validate_upgrade(cluster, cluster_template)
 
         cluster.cluster_template_id = cluster_template.uuid
         cluster.labels["kube_tag"] = cluster_template.labels["kube_tag"]
@@ -523,6 +521,7 @@ class BaseDriver(driver.Driver):
     ):
         utils.validate_network_driver(cluster_template.network_driver)
         utils.validate_kube_tag(cluster_template.labels, required=False)
+        utils.validate_control_plane_provider(cluster_template.labels)
 
     def validate_cluster_template_update(
         self,
@@ -537,6 +536,7 @@ class BaseDriver(driver.Driver):
             utils.validate_network_driver(cluster_template.network_driver)
         if driver_changed or "labels" in changed_fields:
             utils.validate_kube_tag(cluster_template.labels, required=False)
+            utils.validate_control_plane_provider(cluster_template.labels)
 
     def validate_cluster_create(
         self,
@@ -546,6 +546,7 @@ class BaseDriver(driver.Driver):
         node_count: int | None = None,
     ):
         utils.validate_cluster(context, cluster, master_count=master_count)
+        utils.validate_control_plane_provider(cluster.labels)
 
     def validate_cluster_upgrade(
         self,
@@ -555,8 +556,21 @@ class BaseDriver(driver.Driver):
         max_batch_size,
         nodegroup: magnum_objects.NodeGroup,
     ):
+        self._validate_upgrade(cluster, cluster_template)
+
+    def _validate_upgrade(
+        self,
+        cluster: magnum_objects.Cluster,
+        cluster_template: magnum_objects.ClusterTemplate,
+    ):
         utils.validate_kube_tag(cluster_template.labels)
         utils.validate_network_driver(cluster_template.network_driver)
+        # NOTE: The upgrade only takes the version from the template, so what
+        #       runs the control plane stays the same.
+        utils.validate_control_plane_provider(
+            {**cluster.labels, "kube_tag": cluster_template.labels["kube_tag"]},
+            new=False,
+        )
 
     def validate_nodegroup_create(
         self,

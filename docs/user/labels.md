@@ -305,6 +305,17 @@ is often accomplished by deploying a driver on each node.
 
    Default value: `v1.25.3`
 
+* `control_plane_provider`
+
+   What runs the control plane.  With `kubeadm`, it runs on virtual machines in
+   the project of the cluster.  With `kamaji`, the cloud hosts it, and the cluster
+   only has worker nodes.  The operator has to enable this, see
+   [Hosted control planes](../admin/hosted-control-planes.md).
+
+   This label can only be set when the cluster is created.
+
+   Default value: `kubeadm`
+
 * `master_lb_floating_ip_enabled`
 
    Attach a floating IP to the load balancer that fronts the Kubernetes API

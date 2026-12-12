@@ -4,7 +4,7 @@ use crate::{
     addons::{self, ClusterAddon},
     clients::kubernetes::{self, ClientHelpers},
     cluster_api::clusterresourcesets::ClusterResourceSet,
-    features,
+    features, kamaji,
     magnum::{self},
     resources::ClusterClassBuilder,
 };
@@ -182,6 +182,58 @@ impl Driver {
         Ok(Self { client, namespace })
     }
 
+    /// Apply the cluster class for hosted control planes.
+    ///
+    /// This needs the Kamaji control plane provider, so it only happens for
+    /// the clusters that use it.
+    fn apply_kamaji_cluster_class(&self, py: Python<'_>) -> Result<(), kubernetes::Error> {
+        let metadata = ObjectMeta {
+            name: Some(kamaji::CLUSTER_CLASS_NAME.clone()),
+            namespace: Some(self.namespace.clone()),
+            ..Default::default()
+        };
+
+        let mut openstack_cluster_template = features::OPENSTACK_CLUSTER_TEMPLATE.clone();
+        openstack_cluster_template.metadata = metadata.clone();
+
+        let mut openstack_machine_template = features::OPENSTACK_MACHINE_TEMPLATE.clone();
+        openstack_machine_template.metadata = metadata.clone();
+
+        let mut kubeadm_config_template = features::KUBEADM_CONFIG_TEMPLATE.clone();
+        kubeadm_config_template.metadata = metadata.clone();
+
+        let namespace = &self.namespace;
+        let client = &self.client;
+
+        Python::detach(py, || {
+            get_runtime().block_on(async move {
+                client
+                    .create_or_update_namespaced_resource(namespace, openstack_cluster_template)
+                    .await?;
+                client
+                    .create_or_update_namespaced_resource(namespace, openstack_machine_template)
+                    .await?;
+                client
+                    .create_or_update_namespaced_resource(namespace, kubeadm_config_template)
+                    .await?;
+                client
+                    .create_or_update_namespaced_resource(
+                        namespace,
+                        kamaji::control_plane_template(metadata.clone()),
+                    )
+                    .await?;
+                client
+                    .create_or_update_namespaced_resource(
+                        namespace,
+                        kamaji::cluster_class(metadata),
+                    )
+                    .await?;
+
+                Ok(())
+            })
+        })
+    }
+
     // TODO(mnaser): We should move this out of the Python-facing implementation once we have
     //               migrated all the code to Rust.
     fn apply_cluster_class(&self, py: Python<'_>) -> Result<(), kubernetes::Error> {
@@ -303,6 +355,9 @@ impl Driver {
         let cluster: magnum::Cluster = cluster.extract(py)?;
 
         self.apply_cluster_class(py)?;
+        if cluster.labels.is_control_plane_hosted() {
+            self.apply_kamaji_cluster_class(py)?;
+        }
         self.create_legacy_cluster_resource_set(py, &cluster)?;
         self.apply_cloud_provider_cluster_resource_set(py, &cluster, false)?;
 
@@ -313,6 +368,9 @@ impl Driver {
         let cluster: magnum::Cluster = cluster.extract(py)?;
 
         self.apply_cluster_class(py)?;
+        if cluster.labels.is_control_plane_hosted() {
+            self.apply_kamaji_cluster_class(py)?;
+        }
         self.apply_cloud_provider_cluster_resource_set(py, &cluster, true)?;
 
         Ok(())

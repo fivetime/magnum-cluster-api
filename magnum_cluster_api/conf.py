@@ -21,6 +21,10 @@ capi_client_group = cfg.OptGroup(
     name="capi_client", title="Options for the Cluster API client"
 )
 
+kamaji_group = cfg.OptGroup(
+    name="kamaji", title="Options for control planes that Kamaji hosts"
+)
+
 manila_client_group = cfg.OptGroup(
     name="manila_client", title="Options for the Manila client"
 )
@@ -45,6 +49,77 @@ capi_client_opts = [
             "Type of endpoint in Identity service catalog to use "
             "for communication with the OpenStack service."
         ),
+    ),
+]
+
+
+kamaji_opts = [
+    cfg.BoolOpt(
+        "enabled",
+        default=False,
+        help=_(
+            "Allow clusters with the label control_plane_provider=kamaji, whose "
+            "control plane runs as pods on the management cluster. Requires Kamaji "
+            "and its Cluster API control plane provider there."
+        ),
+    ),
+    cfg.StrOpt(
+        "max_kubernetes_version",
+        help=_(
+            "Newest Kubernetes minor version that the installed Kamaji supports, "
+            "such as v1.36. Clusters that ask for a newer one are refused, instead "
+            "of never becoming ready. No limit when unset."
+        ),
+    ),
+    cfg.StrOpt(
+        "datastore",
+        default="default",
+        help=_("Kamaji DataStore that holds the state of the clusters."),
+    ),
+    cfg.DictOpt(
+        "service_labels",
+        default={},
+        help=_("Labels of the load balancer service of each control plane."),
+    ),
+    cfg.DictOpt(
+        "service_annotations",
+        default={},
+        help=_("Annotations of the load balancer service of each control plane."),
+    ),
+    cfg.DictOpt(
+        "node_selector",
+        default={},
+        help=_("Nodes of the management cluster that run the control planes."),
+    ),
+    cfg.DictOpt(
+        "api_server_requests",
+        default={"cpu": "100m", "memory": "512Mi"},
+        help=_("Resource requests of each kube-apiserver."),
+    ),
+    cfg.DictOpt(
+        "api_server_limits",
+        default={"cpu": "2", "memory": "2Gi"},
+        help=_("Resource limits of each kube-apiserver."),
+    ),
+    cfg.DictOpt(
+        "controller_manager_requests",
+        default={"cpu": "50m", "memory": "128Mi"},
+        help=_("Resource requests of each kube-controller-manager."),
+    ),
+    cfg.DictOpt(
+        "controller_manager_limits",
+        default={"cpu": "1", "memory": "1Gi"},
+        help=_("Resource limits of each kube-controller-manager."),
+    ),
+    cfg.DictOpt(
+        "scheduler_requests",
+        default={"cpu": "20m", "memory": "64Mi"},
+        help=_("Resource requests of each kube-scheduler."),
+    ),
+    cfg.DictOpt(
+        "scheduler_limits",
+        default={"cpu": "500m", "memory": "512Mi"},
+        help=_("Resource limits of each kube-scheduler."),
     ),
 ]
 
@@ -99,6 +174,7 @@ common_security_opts = [
 ALL_GROUPS = [
     auto_scaling_group,
     capi_client_group,
+    kamaji_group,
     manila_client_group,
     proxy_group,
 ]
@@ -107,6 +183,7 @@ ALL_OPTS = [
     (auto_scaling_group, auto_scaling_opts),
     (capi_client_group, capi_client_opts),
     (capi_client_group, common_security_opts),
+    (kamaji_group, kamaji_opts),
     (manila_client_group, manila_client_opts),
     (manila_client_group, common_security_opts),
     (proxy_group, proxy_opts),

@@ -74,6 +74,49 @@ class KubeadmControlPlane(NamespacedAPIObject):
     endpoint = "kubeadmcontrolplanes"
     kind = "KubeadmControlPlane"
 
+    @property
+    def updated_replicas(self) -> int | None:
+        return self.obj.get("status", {}).get("updatedReplicas")
+
+    def is_current(self, version: str) -> bool:
+        """Whether the status is about the current spec, with this version."""
+        observed_generation = self.obj.get("status", {}).get("observedGeneration", 0)
+
+        return (
+            observed_generation >= self.obj["metadata"]["generation"]
+            and self.obj["spec"]["version"] == version
+        )
+
+
+class KamajiControlPlane(NamespacedAPIObject):
+    version = "controlplane.cluster.x-k8s.io/v1alpha2"
+    endpoint = "kamajicontrolplanes"
+    kind = "KamajiControlPlane"
+
+    @property
+    def updated_replicas(self) -> int | None:
+        return self.obj.get("status", {}).get("upToDateReplicas")
+
+    def is_current(self, version: str) -> bool:
+        """Whether the status is about the current spec, with this version."""
+        status = self.obj.get("status", {})
+        # NOTE: There is no `observedGeneration` in the status itself. The
+        #       provider sets this condition at the end of each reconciliation.
+        observed_generation = max(
+            (
+                condition.get("observedGeneration", 0)
+                for condition in status.get("conditions", [])
+                if condition["type"] == "Available"
+            ),
+            default=0,
+        )
+
+        return (
+            observed_generation >= self.obj["metadata"]["generation"]
+            and self.obj["spec"]["version"] == version
+            and status.get("version") == version
+        )
+
 
 class MachineDeployment(NamespacedAPIObject):
     version = "cluster.x-k8s.io/v1beta1"

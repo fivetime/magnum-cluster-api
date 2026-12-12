@@ -156,16 +156,14 @@ impl ToRenderedValue for ClusterClassPatchesDefinitionsJsonPatchesValueFrom {
         if self.variable.is_some() {
             let variable = self.variable.as_ref().unwrap();
 
+            // Cluster API keeps the type of a variable, also of a field inside
+            // of one. Only the builtin variables are not in the values.
+            let json = serde_json::to_value(values).expect("serialization to json should succeed");
+            if let Some(value) = json.pointer(&format!("/{}", variable.replace('.', "/"))) {
+                return value.clone();
+            }
+
             if !variable.contains('.') {
-                let json =
-                    serde_json::to_value(values).expect("serialization to json should succeed");
-
-                if let serde_json::Value::Object(map) = json {
-                    if let Some(value) = map.get(variable) {
-                        return value.clone();
-                    }
-                }
-
                 unimplemented!("variable {} should be present in values", variable);
             }
         }
