@@ -48,6 +48,17 @@ Options under this group are used for auto scaling.
     **Type**: `string`
     **Default value**: `$image_repository/cluster-autoscaler:v1.27.2`
 
+## freeze
+Options under this group are used for frozen clusters, see
+[Freezing clusters](../admin/freezing-clusters.md).
+
+`unfreeze_timeout`
+
+:   Seconds to wait for the nodes of a cluster that is unfrozen. After that, Cluster API
+    takes over again and replaces the nodes that are still not ready.
+    **Type**: `integer`
+    **Default value**: `1200`
+
 ## kamaji
 Options under this group are used for control planes that Kamaji hosts, see
 [Hosted control planes](../admin/hosted-control-planes.md).

@@ -21,10 +21,12 @@ from magnum.common import exception as magnum_exception  # type: ignore
 from magnum.conductor import scale_manager  # type: ignore
 from magnum.drivers.common import driver  # type: ignore
 from magnum.objects import fields  # type: ignore
+from oslo_log import log as logging  # type: ignore
 
 from magnum_cluster_api import (
     clients,
     exceptions,
+    freeze,
     magnum_cluster_api,
     monitor,
     objects,
@@ -32,6 +34,8 @@ from magnum_cluster_api import (
     sync,
     utils,
 )
+
+LOG = logging.getLogger(__name__)
 
 
 def cluster_lock_wrapper(func):
@@ -247,6 +251,9 @@ class BaseDriver(driver.Driver):
         # NOTE(mnaser): We may be called with a stale cluster object, so we
         #               need to refresh it to make sure we have the latest data.
         cluster.refresh()
+
+        if utils.is_frozen(cluster):
+            return self._update_frozen_cluster(cluster)
 
         # TODO: watch for topology change instead
         node_groups = [
@@ -484,6 +491,137 @@ class BaseDriver(driver.Driver):
         # NOTE(mnaser): We do not save the cluster object here because the Magnum driver
         #               will save the object that it passed to us here.
 
+    def _set_freeze(self, cluster: magnum_objects.Cluster, **values):
+        now = freeze.now()
+        cluster.freeze = {
+            **(cluster.freeze or {"at": now}),
+            "changed_at": now,
+            **{key: value for key, value in values.items() if value is not None},
+        }
+        cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+        cluster.status_reason = None
+        cluster.save()
+
+    def _refresh_to_freeze(self, cluster: magnum_objects.Cluster):
+        # NOTE: The cluster may have changed while this waited for the lock.
+        cluster.refresh()
+        if cluster.status in (
+            fields.ClusterStatus.DELETE_IN_PROGRESS,
+            fields.ClusterStatus.DELETE_COMPLETE,
+        ):
+            raise magnum_exception.ClusterFreezeNotAllowed(
+                cluster=cluster.uuid, status=cluster.status
+            )
+
+    @cluster_lock_wrapper
+    def freeze_cluster(
+        self, context, cluster: magnum_objects.Cluster, reason: str | None = None
+    ):
+        """
+        Stop everything that the cluster runs, and keep all of its data.
+
+        This only says what to do, `update_cluster_status` does it.
+        """
+        self._refresh_to_freeze(cluster)
+
+        if not cluster.freeze:
+            self._set_freeze(
+                cluster,
+                status=freeze.FREEZING,
+                reason=reason,
+                status_before=cluster.status,
+                status_reason_before=cluster.status_reason,
+            )
+        elif cluster.freeze["status"] == freeze.UNFREEZING:
+            self._set_freeze(
+                cluster, status=freeze.FREEZING, reason=reason, at=freeze.now()
+            )
+
+    @cluster_lock_wrapper
+    def unfreeze_cluster(self, context, cluster: magnum_objects.Cluster):
+        """
+        Start a frozen cluster again.
+
+        This only says what to do, `update_cluster_status` does it.
+        """
+        self._refresh_to_freeze(cluster)
+
+        if cluster.freeze and cluster.freeze["status"] != freeze.UNFREEZING:
+            self._set_freeze(cluster, status=freeze.UNFREEZING)
+
+    def _update_frozen_cluster(self, cluster: magnum_objects.Cluster):
+        """
+        Take the next step of a freeze or unfreeze, or keep the cluster frozen.
+
+        An error is shown in the status reason, and the step is tried again.
+        """
+        # NOTE: An operation that was still running when the cluster was frozen
+        #       may have failed since.
+        if cluster.status.endswith("_FAILED"):
+            cluster.freeze = {
+                **cluster.freeze,
+                "status_before": cluster.status,
+                "status_reason_before": cluster.status_reason or "",
+            }
+
+        try:
+            waiting = self._take_freeze_step(cluster)
+        except Exception as e:
+            LOG.exception("Failed to freeze or unfreeze cluster %s", cluster.uuid)
+            waiting = str(e)
+
+        status = cluster.freeze["status"]
+        if status == freeze.FROZEN:
+            if waiting:
+                LOG.warning("Frozen cluster %s: %s", cluster.uuid, waiting)
+            cluster.status = fields.ClusterStatus.UPDATE_COMPLETE
+            cluster.status_reason = waiting
+        elif waiting:
+            cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+            cluster.status_reason = waiting
+        elif status == freeze.FREEZING:
+            cluster.freeze = {
+                **cluster.freeze,
+                "status": freeze.FROZEN,
+                "changed_at": freeze.now(),
+            }
+            cluster.status = fields.ClusterStatus.UPDATE_COMPLETE
+            cluster.status_reason = None
+        else:
+            before = cluster.freeze.get("status_before", "")
+            if before.endswith("_FAILED"):
+                cluster.status = before
+                cluster.status_reason = cluster.freeze.get("status_reason_before")
+            else:
+                # NOTE: This also starts the autoscaler again.
+                cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+                cluster.status_reason = None
+            cluster.freeze = None
+        cluster.save()
+
+    def _take_freeze_step(self, cluster: magnum_objects.Cluster) -> str | None:
+        capi_cluster = None
+        if cluster.stack_id:
+            capi_cluster = objects.Cluster.for_magnum_cluster_or_none(
+                self.k8s_api, cluster
+            )
+
+        if capi_cluster is None:
+            # NOTE: There is nothing to stop, unless it is just being created.
+            if cluster.freeze.get("status_before") == (
+                fields.ClusterStatus.CREATE_IN_PROGRESS
+            ):
+                return "Waiting for the cluster to be created"
+            return None
+        if capi_cluster.obj["metadata"].get("deletionTimestamp"):
+            # NOTE: Cluster API never finishes the deletion of a paused cluster.
+            return "The cluster is being deleted"
+
+        freezer = freeze.Freezer(self.k8s_api, cluster)
+        if cluster.freeze["status"] == freeze.UNFREEZING:
+            return freezer.unfreeze(capi_cluster)
+        return freezer.freeze(capi_cluster)
+
     @cluster_lock_wrapper
     def delete_cluster(self, context, cluster: magnum_objects.Cluster):
         """
@@ -500,6 +638,11 @@ class BaseDriver(driver.Driver):
         #               https://github.com/kubernetes-sigs/cluster-api-provider-openstack/pull/990
         utils.delete_loadbalancers(context, cluster)
 
+        freezer = None
+        if getattr(cluster, "freeze", None):
+            freezer = freeze.Freezer(self.k8s_api, cluster)
+            freezer.release()
+
         if (cluster.labels or {}).get("kube_tag"):
             self.rust_driver.delete_cluster(cluster)
         resources.Cluster(
@@ -510,6 +653,16 @@ class BaseDriver(driver.Driver):
             rust_driver=self.rust_driver,
         ).delete()
         resources.ClusterAutoscalerHelmRelease(self.k8s_api, cluster).delete()
+
+        if freezer is not None:
+            # NOTE: Only now, so that Cluster API goes straight to the deletion.
+            capi_cluster = objects.Cluster.for_magnum_cluster_or_none(
+                self.k8s_api, cluster
+            )
+            if capi_cluster is not None:
+                freezer.set_paused(capi_cluster, False)
+            cluster.freeze = None
+            cluster.save()
 
     # magnum-cluster-api driver supports control plane resize
     def validate_master_resize(self, node_count):

@@ -21,6 +21,8 @@ capi_client_group = cfg.OptGroup(
     name="capi_client", title="Options for the Cluster API client"
 )
 
+freeze_group = cfg.OptGroup(name="freeze", title="Options for freezing clusters")
+
 kamaji_group = cfg.OptGroup(
     name="kamaji", title="Options for control planes that Kamaji hosts"
 )
@@ -48,6 +50,20 @@ capi_client_opts = [
         help=_(
             "Type of endpoint in Identity service catalog to use "
             "for communication with the OpenStack service."
+        ),
+    ),
+]
+
+
+freeze_opts = [
+    cfg.IntOpt(
+        "unfreeze_timeout",
+        default=1200,
+        min=0,
+        help=_(
+            "Seconds to wait for the nodes of a cluster that is unfrozen. After "
+            "that, Cluster API takes over again and replaces the nodes that are "
+            "still not ready."
         ),
     ),
 ]
@@ -174,6 +190,7 @@ common_security_opts = [
 ALL_GROUPS = [
     auto_scaling_group,
     capi_client_group,
+    freeze_group,
     kamaji_group,
     manila_client_group,
     proxy_group,
@@ -183,6 +200,7 @@ ALL_OPTS = [
     (auto_scaling_group, auto_scaling_opts),
     (capi_client_group, capi_client_opts),
     (capi_client_group, common_security_opts),
+    (freeze_group, freeze_opts),
     (kamaji_group, kamaji_opts),
     (manila_client_group, manila_client_opts),
     (manila_client_group, common_security_opts),

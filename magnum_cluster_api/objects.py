@@ -330,6 +330,29 @@ class OpenStackMachine(NamespacedAPIObject):
     kind = "OpenStackMachine"
 
 
+class TenantControlPlane(NamespacedAPIObject):
+    version = "kamaji.clastix.io/v1alpha1"
+    endpoint = "tenantcontrolplanes"
+    kind = "TenantControlPlane"
+
+    @property
+    def replicas(self) -> int | None:
+        """How many pods there should be."""
+        return self.obj["spec"]["controlPlane"]["deployment"].get("replicas")
+
+    @property
+    def current_replicas(self) -> int:
+        """How many pods there are."""
+        resources = self.obj.get("status", {}).get("kubernetesResources", {})
+        return resources.get("deployment", {}).get("replicas", 0)
+
+
+class Lease(NamespacedAPIObject):
+    version = "coordination.k8s.io/v1"
+    endpoint = "leases"
+    kind = "Lease"
+
+
 class StorageClass(pykube.objects.APIObject):
     version = "storage.k8s.io/v1"
     endpoint = "storageclasses"

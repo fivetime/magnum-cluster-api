@@ -768,6 +768,7 @@ def test_delete_cluster_without_kube_tag_skips_rust_driver(mocker, labels):
     )
 
     cluster = mocker.Mock(uuid="cluster-uuid", stack_id="kube-abcde", labels=labels)
+    cluster.freeze = None
     drv.delete_cluster(mocker.Mock(), cluster)
 
     drv.rust_driver.delete_cluster.assert_not_called()
@@ -789,6 +790,7 @@ def test_delete_cluster_with_kube_tag_calls_rust_driver(mocker):
     cluster = mocker.Mock(
         uuid="cluster-uuid", stack_id="kube-abcde", labels={"kube_tag": "v1.31.0"}
     )
+    cluster.freeze = None
     drv.delete_cluster(mocker.Mock(), cluster)
 
     drv.rust_driver.delete_cluster.assert_called_once_with(cluster)
@@ -1035,6 +1037,7 @@ def test_update_cluster_status_installs_autoscaler_for_elastic_node_group(
     cluster = mocker.Mock(
         uuid="cluster-uuid", labels={}, status=status, nodegroups=[master, *workers]
     )
+    cluster.freeze = None
 
     drv.update_cluster_status(mocker.Mock(), cluster)
 

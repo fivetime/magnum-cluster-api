@@ -367,6 +367,15 @@ def is_control_plane_hosted(cluster: magnum_objects.Cluster) -> bool:
     return get_control_plane_provider(cluster.labels) == "kamaji"
 
 
+def is_frozen(cluster: magnum_objects.Cluster) -> bool:
+    """Whether the cluster is frozen, or about to be frozen or unfrozen."""
+    # NOTE: Only Magnum releases with the freeze API have this field. The
+    #       deletion of a frozen cluster is like any other.
+    return bool(getattr(cluster, "freeze", None)) and not cluster.status.startswith(
+        "DELETE"
+    )
+
+
 def get_keystone_auth_enabled(cluster: magnum_objects.Cluster) -> bool:
     """
     Whether the API server accepts Keystone tokens.
