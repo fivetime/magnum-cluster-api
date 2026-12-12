@@ -43,7 +43,9 @@ const VARIABLE: &str = "hostedControlPlane";
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[schemars(inline)]
 pub struct ComponentResources {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub requests: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub limits: BTreeMap<String, String>,
 }
 
@@ -159,12 +161,6 @@ fn control_plane_patches() -> Vec<ClusterClassPatches> {
             None,
             vec![
                 add_variable("dataStoreName", "hostedControlPlane.dataStoreName"),
-                add_variable("network/serviceLabels", "hostedControlPlane.serviceLabels"),
-                add_variable(
-                    "network/serviceAnnotations",
-                    "hostedControlPlane.serviceAnnotations",
-                ),
-                add_variable("deployment/nodeSelector", "hostedControlPlane.nodeSelector"),
                 add_variable(
                     "apiServer/resources",
                     "hostedControlPlane.apiServerResources",
@@ -182,6 +178,32 @@ fn control_plane_patches() -> Vec<ClusterClassPatches> {
                     r#""--tls-cipher-suites={{ .apiServerTLSCipherSuites }}""#,
                 ),
             ],
+        ),
+        // The provider drops empty maps when it writes the control plane, and the
+        // topology controller puts them back, forever. So never set one.
+        control_plane_patch(
+            "hostedServiceLabels",
+            Some("{{ if .hostedControlPlane.serviceLabels }}true{{end}}"),
+            vec![add_variable(
+                "network/serviceLabels",
+                "hostedControlPlane.serviceLabels",
+            )],
+        ),
+        control_plane_patch(
+            "hostedServiceAnnotations",
+            Some("{{ if .hostedControlPlane.serviceAnnotations }}true{{end}}"),
+            vec![add_variable(
+                "network/serviceAnnotations",
+                "hostedControlPlane.serviceAnnotations",
+            )],
+        ),
+        control_plane_patch(
+            "hostedNodeSelector",
+            Some("{{ if .hostedControlPlane.nodeSelector }}true{{end}}"),
+            vec![add_variable(
+                "deployment/nodeSelector",
+                "hostedControlPlane.nodeSelector",
+            )],
         ),
         control_plane_patch(
             "hostedAdmissionControlList",
@@ -315,6 +337,7 @@ mod tests {
     use crate::{features::test::ToPatch, resources::fixtures::default_values, resources::Values};
     use maplit::btreemap;
     use pretty_assertions::assert_eq;
+    use serde_gtmpl::ToGtmplValue;
 
     #[derive(Serialize, Deserialize)]
     struct HostedValues {
@@ -348,12 +371,15 @@ mod tests {
         }
     }
 
-    /// Apply the patches with the given names to the template.
+    /// Apply the enabled patches with the given names, or all of them.
     fn patched_spec(names: &[&str], values: &HostedValues) -> serde_json::Value {
         let mut template = serde_json::to_value(control_plane_template(metadata())).unwrap();
 
         for patch in control_plane_patches() {
-            if !names.contains(&patch.name.as_str()) {
+            let enabled = patch.enabled_if.is_none_or(|template| {
+                gtmpl::template(&template, values.to_gtmpl_value("v1.36.7")).unwrap() == "true"
+            });
+            if !enabled || !(names.is_empty() || names.contains(&patch.name.as_str())) {
                 continue;
             }
             for definition in patch.definitions.unwrap() {
@@ -466,7 +492,13 @@ mod tests {
 
     #[test]
     fn test_operator_configuration() {
-        let spec = patched_spec(&["hostedControlPlane"], &hosted_values(default_values()));
+        let names = [
+            "hostedControlPlane",
+            "hostedServiceLabels",
+            "hostedServiceAnnotations",
+            "hostedNodeSelector",
+        ];
+        let spec = patched_spec(&names, &hosted_values(default_values()));
 
         assert_eq!(spec["dataStoreName"], "magnum");
         assert_eq!(spec["network"]["serviceType"], "LoadBalancer");
@@ -488,6 +520,27 @@ mod tests {
                     default_values().api_server_tls_cipher_suites
                 ),
             ])
+        );
+    }
+
+    #[test]
+    fn test_empty_maps_are_not_set() {
+        let mut values = hosted_values(default_values());
+        values.hosted_control_plane = HostedControlPlaneConfig {
+            api_server_resources: ComponentResources {
+                requests: btreemap! {"cpu".into() => "100m".into()},
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let spec = patched_spec(&[], &values);
+
+        assert_eq!(spec["network"], json!({"serviceType": "LoadBalancer"}));
+        assert_eq!(spec["deployment"], json!({}));
+        assert_eq!(
+            spec["apiServer"]["resources"],
+            json!({"requests": {"cpu": "100m"}})
         );
     }
 

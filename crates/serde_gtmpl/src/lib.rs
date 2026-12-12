@@ -5,7 +5,7 @@ pub trait ToGtmplValue {
     fn to_gtmpl_value(&self, version: &str) -> gtmpl_value::Value;
 }
 
-fn json_to_gtmpl_value(json: &serde_json::Value, version: &str) -> gtmpl_value::Value {
+fn json_to_gtmpl_value(json: &serde_json::Value) -> gtmpl_value::Value {
     match json {
         serde_json::Value::Null => gtmpl_value::Value::Nil,
         serde_json::Value::Bool(b) => (*b).into(),
@@ -23,15 +23,26 @@ fn json_to_gtmpl_value(json: &serde_json::Value, version: &str) -> gtmpl_value::
         serde_json::Value::String(s) => s.into(),
         serde_json::Value::Array(arr) => arr
             .iter()
-            .map(|v| json_to_gtmpl_value(v, version))
+            .map(json_to_gtmpl_value)
             .collect::<Vec<_>>()
             .into(),
         serde_json::Value::Object(map) => {
-            let mut object = map
+            let object = map
                 .iter()
-                .map(|(k, v)| (k.clone(), json_to_gtmpl_value(v, version)))
+                .map(|(k, v)| (k.clone(), json_to_gtmpl_value(v)))
                 .collect::<std::collections::HashMap<_, _>>();
 
+            gtmpl_value::Value::Object(object)
+        }
+    }
+}
+
+impl<T: Serialize + DeserializeOwned> ToGtmplValue for T {
+    fn to_gtmpl_value(&self, version: &str) -> gtmpl_value::Value {
+        let mut value = json_to_gtmpl_value(&json!(self));
+
+        // Like Cluster API, next to the variables and not inside of them.
+        if let gtmpl_value::Value::Object(object) = &mut value {
             // XXX(mnaser): This is stinky, but we only use this in test anyways.
             object.insert(
                 "builtin".to_string(),
@@ -70,16 +81,9 @@ fn json_to_gtmpl_value(json: &serde_json::Value, version: &str) -> gtmpl_value::
                     .collect(),
                 ),
             );
-
-            gtmpl_value::Value::Object(object)
         }
-    }
-}
 
-impl<T: Serialize + DeserializeOwned> ToGtmplValue for T {
-    fn to_gtmpl_value(&self, version: &str) -> gtmpl_value::Value {
-        let json = json!(self);
-        json_to_gtmpl_value(&json, version)
+        value
     }
 }
 

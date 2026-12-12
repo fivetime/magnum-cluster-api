@@ -383,9 +383,11 @@ def get_hosted_control_plane_config() -> dict:
     """Get the value of the ``hostedControlPlane`` variable of the ClusterClass."""
 
     def resources(component: str) -> dict:
+        # Without empty maps, see the patches of the ClusterClass.
         return {
-            "requests": dict(CONF.kamaji[f"{component}_requests"]),
-            "limits": dict(CONF.kamaji[f"{component}_limits"]),
+            kind: dict(CONF.kamaji[f"{component}_{kind}"])
+            for kind in ("requests", "limits")
+            if CONF.kamaji[f"{component}_{kind}"]
         }
 
     return {

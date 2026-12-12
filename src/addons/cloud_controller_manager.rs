@@ -4,7 +4,7 @@ use crate::{
 };
 use docker_image::DockerImage;
 use include_dir::include_dir;
-use k8s_openapi::api::core::v1::{HostPathVolumeSource, Volume, VolumeMount};
+use k8s_openapi::api::core::v1::{HostPathVolumeSource, Toleration, Volume, VolumeMount};
 use maplit::btreemap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,6 +26,8 @@ pub struct CloudControllerManagerValues {
 
     #[serde(rename = "nodeSelector")]
     node_selector: BTreeMap<String, Option<String>>,
+
+    tolerations: Vec<Toleration>,
 }
 
 impl ClusterAddonValues for CloudControllerManagerValues {
@@ -81,8 +83,17 @@ impl TryFrom<magnum::Cluster> for CloudControllerManagerValues {
         // workers. Helm merges the values with those of the chart, and only
         // a null removes the selector that the chart has.
         let mut node_selector = values.node_selector;
+        let mut tolerations = values.tolerations;
         if cluster.labels.is_control_plane_hosted() {
             node_selector.values_mut().for_each(|value| *value = None);
+
+            // Cluster API puts this taint on workers, and takes it away when
+            // they have a provider ID, which only comes from here.
+            tolerations.push(Toleration {
+                key: Some("node.cluster.x-k8s.io/uninitialized".to_string()),
+                effect: Some("NoSchedule".to_string()),
+                ..Default::default()
+            });
         }
 
         let image = DockerImage::parse(&values.image.repository)?;
@@ -139,6 +150,7 @@ impl TryFrom<magnum::Cluster> for CloudControllerManagerValues {
                     .build(),
             )
             .node_selector(node_selector)
+            .tolerations(tolerations)
             .build();
 
         Ok(values)
@@ -307,7 +319,7 @@ mod tests {
     #[rstest]
     #[case("kubeadm", true)]
     #[case("kamaji", false)]
-    fn test_manifest_node_selector(#[case] provider: &str, #[case] expected: bool) {
+    fn test_manifest_scheduling(#[case] provider: &str, #[case] control_plane_nodes: bool) {
         let cluster = magnum::Cluster {
             uuid: "sample-uuid".to_string(),
             labels: magnum::ClusterLabels::builder()
@@ -328,12 +340,25 @@ mod tests {
         .find(|document| document["kind"] == "DaemonSet")
         .expect("no DaemonSet in the manifest");
 
+        let spec = &daemon_set["spec"]["template"]["spec"];
+        let tolerated: Vec<_> = spec["tolerations"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|toleration| toleration["key"].as_str())
+            .collect();
+
         assert_eq!(
-            daemon_set["spec"]["template"]["spec"]["nodeSelector"]
+            spec["nodeSelector"]
                 .get("node-role.kubernetes.io/control-plane")
                 .is_some(),
-            expected
+            control_plane_nodes
         );
+        assert_eq!(
+            tolerated.contains(&"node.cluster.x-k8s.io/uninitialized"),
+            !control_plane_nodes
+        );
+        assert!(tolerated.contains(&"node.cloudprovider.kubernetes.io/uninitialized"));
     }
 
     #[test]

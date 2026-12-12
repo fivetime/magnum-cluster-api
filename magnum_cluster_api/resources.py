@@ -755,7 +755,9 @@ class ApiCertificateAuthoritySecret(CertificateAuthoritySecret):
         #       so that it accepts the credentials that Magnum signs.
         if utils.is_control_plane_hosted(self.cluster):
             data = resource["stringData"]
-            data["ca.crt"] = data["tls.crt"]
+            # It compares the certificate with the ones in its kubeconfigs, which
+            # end with a newline, and signs them again when they differ.
+            data["ca.crt"] = data["tls.crt"].strip() + "\n"
             data["ca.key"] = data["tls.key"]
 
         return resource

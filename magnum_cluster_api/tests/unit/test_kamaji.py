@@ -129,7 +129,8 @@ def test_hosted_control_plane_gets_authority_under_kamaji_keys(
 
     assert data["tls.crt"] == "certificate"
     assert data["tls.key"] == "key"
-    assert (data.get("ca.crt") == "certificate") is expected
+    # Byte for byte what Kamaji writes to its kubeconfigs.
+    assert (data.get("ca.crt") == "certificate\n") is expected
     assert (data.get("ca.key") == "key") is expected
 
 
