@@ -69,6 +69,7 @@ pub mod node_bootstrap;
 pub mod openid_connect;
 pub mod operating_system;
 pub mod server_groups;
+pub mod server_metadata;
 pub mod ssh_key;
 pub mod tls;
 pub mod volumes;

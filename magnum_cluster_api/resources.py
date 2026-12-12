@@ -445,6 +445,7 @@ class CloudProviderClusterResourcesSecret(ClusterBase):
                     )
                 },
             }
+
             # A share type needs a share network only when the driver handles
             # share servers. With DHSS=False - CephFS and the NFS backends
             # generally - Manila puts the share on a network it already owns and
@@ -990,6 +991,12 @@ def mutate_machine_deployment(
                         "name": "hardwareDiskBus",
                         "value": image.get("hw_disk_bus") or "",
                     },
+                    {
+                        "name": "serverMetadata",
+                        "value": utils.get_server_metadata(
+                            cluster, node_group.role, node_group.name, node_group.labels
+                        ),
+                    },
                     # NOTE(oleks): Override using MachineDeployment-level variables for node groups
                     {
                         "name": "serverGroupId",
@@ -1335,6 +1342,15 @@ class Cluster(ClusterBase):
                         {
                             "name": "nodeBootstrap",
                             "value": utils.get_node_bootstrap(self.cluster, image),
+                        },
+                        {
+                            "name": "serverMetadata",
+                            "value": utils.get_server_metadata(
+                                self.cluster,
+                                self.cluster.default_ng_master.role,
+                                self.cluster.default_ng_master.name,
+                                self.cluster.labels,
+                            ),
                         },
                         {
                             "name": "kubeletTLSCipherSuites",

@@ -588,9 +588,21 @@ class BaseDriver(driver.Driver):
         self._clear_empty_failure_domains(cluster)
 
         cluster_resource = objects.Cluster.for_magnum_cluster(self.k8s_api, cluster)
-        cluster_resource.obj["spec"]["topology"]["workers"][
-            "machineDeployments"
-        ].append(resources.mutate_machine_deployment(context, cluster, nodegroup))
+        topology = cluster_resource.obj["spec"]["topology"]
+        machine_deployment = resources.mutate_machine_deployment(
+            context, cluster, nodegroup
+        )
+
+        # NOTE: The cluster may still be on the ClusterClass of an older release,
+        #       which does not have this variable and would reject it.
+        if "serverMetadata" not in {v["name"] for v in topology.get("variables", [])}:
+            machine_deployment["variables"]["overrides"] = [
+                override
+                for override in machine_deployment["variables"]["overrides"]
+                if override["name"] != "serverMetadata"
+            ]
+
+        topology["workers"]["machineDeployments"].append(machine_deployment)
 
         utils.kube_apply_patch(cluster_resource)
 

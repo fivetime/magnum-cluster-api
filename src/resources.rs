@@ -178,7 +178,7 @@ pub mod fixtures {
     use crate::{
         features::{
             api_server_load_balancer, audit_log, boot_volume, node_bootstrap, openid_connect,
-            operating_system,
+            operating_system, server_metadata,
         },
         resources::Values,
     };
@@ -270,6 +270,10 @@ pub mod fixtures {
             .apt_proxy_config("bar".into())
             .server_group_id("server-group-1".into())
             .is_server_group_diff_failure_domain(true)
+            .server_metadata(vec![server_metadata::ServerMetadataItem::builder()
+                .key("magnum_cluster_uuid".to_string())
+                .value("cluster-uuid".to_string())
+                .build()])
             .ssh_key_name("my-key".into())
             .api_server_tls_cipher_suites("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305".into())
             .api_server_sans("".into())
@@ -321,7 +325,7 @@ mod tests {
         let values = default_values();
         let variables: Vec<ClusterTopologyVariables> = values.into();
 
-        assert_eq!(variables.len(), 41);
+        assert_eq!(variables.len(), 42);
 
         for var in &variables {
             match var.name.as_str() {
@@ -339,6 +343,9 @@ mod tests {
                 }
                 "bootVolumeAvailabilityZone" => {
                     assert_eq!(var.value, json!(default_values().boot_volume_availability_zone));
+                }
+                "serverMetadata" => {
+                    assert_eq!(var.value, json!(default_values().server_metadata));
                 }
                 "clusterIdentityRefName" => {
                     assert_eq!(var.value, json!(default_values().cluster_identity_ref_name));

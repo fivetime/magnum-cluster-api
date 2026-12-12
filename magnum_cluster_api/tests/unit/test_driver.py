@@ -417,17 +417,21 @@ class TestDriver:
         self.cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
         self.node_group.status = fields.ClusterStatus.CREATE_IN_PROGRESS
 
+        # The ClusterClass of this cluster has no such variable.
+        machine_deployment = resources.mutate_machine_deployment(
+            context, self.cluster, self.node_group
+        )
+        machine_deployment["variables"]["overrides"] = [
+            override
+            for override in machine_deployment["variables"]["overrides"]
+            if override["name"] != "serverMetadata"
+        ]
+
         with requests_mock as rsps:
             self.setup_node_group_tests(
                 rsps,
                 before=[],
-                after=[
-                    resources.mutate_machine_deployment(
-                        context,
-                        self.cluster,
-                        self.node_group,
-                    ),
-                ],
+                after=[machine_deployment],
             )
 
             ubuntu_driver.create_nodegroup(context, self.cluster, self.node_group)
@@ -701,7 +705,7 @@ def test_driver_api_validation_hooks(mocker):
     with pytest.raises(exceptions.InvalidKubeTag):
         drv.validate_cluster_create(ctx, cluster, master_count=1, node_count=1)
 
-    ng = mocker.Mock()
+    ng = mocker.Mock(labels={})
     ng.name = "valid-pool"
     drv.validate_nodegroup_create(ctx, cluster, ng)
     drv.validate_cluster_upgrade(ctx, cluster, ct, 1, ng)
@@ -717,7 +721,7 @@ def test_driver_api_validation_hooks(mocker):
         drv.validate_cluster_upgrade(ctx, cluster, bad_cni_ct, 1, ng)
 
     for bad_name in ("Invalid_Name", "invalid_name"):
-        bad_ng = mocker.Mock()
+        bad_ng = mocker.Mock(labels={})
         bad_ng.name = bad_name
         with pytest.raises(exceptions.MachineInvalidName):
             drv.validate_nodegroup_create(ctx, cluster, bad_ng)
@@ -831,3 +835,145 @@ def test_driver_lazy_client_initialization_and_new(mocker):
     assert drv.rust_driver is mock.sentinel.rust
     mock_pykube.assert_called_once_with()
     mock_rust_cls.assert_called_once_with("magnum-system")
+
+
+def _machine_deployment(
+    generation=2, observed=2, replicas=3, version="v1.37.3", **status
+):
+    return objects.MachineDeployment(
+        None,
+        {
+            "metadata": {"name": "md", "generation": generation},
+            "spec": {
+                "replicas": replicas,
+                "template": {"metadata": {}, "spec": {"version": version}},
+            },
+            "status": {
+                "phase": "Running",
+                "observedGeneration": observed,
+                "replicas": 3,
+                "updatedReplicas": 3,
+                "readyReplicas": 3,
+                **status,
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "machine_deployment,expected",
+    [
+        (_machine_deployment(), True),
+        # Still the status of before the resize
+        (_machine_deployment(observed=1), False),
+        (_machine_deployment(observed=1, replicas=5), False),
+        # Scaling up, then scaling down
+        (_machine_deployment(replicas=5), False),
+        (_machine_deployment(replicas=1), False),
+        (_machine_deployment(replicas=3, readyReplicas=2), False),
+        (_machine_deployment(replicas=3, updatedReplicas=1), False),
+        (_machine_deployment(phase="ScalingUp"), False),
+        # The topology controller did not hand the upgrade down yet
+        (_machine_deployment(version="v1.36.7"), False),
+        (_machine_deployment(replicas=None), False),
+    ],
+)
+def test_machine_deployment_is_rolled_out(machine_deployment, expected):
+    assert machine_deployment.is_rolled_out("v1.37.3") is expected
+
+
+def test_machine_deployment_without_machines_is_rolled_out():
+    md = _machine_deployment(replicas=0)
+    # The API server leaves out zero counters.
+    for field in ("replicas", "updatedReplicas", "readyReplicas"):
+        del md.obj["status"][field]
+
+    assert md.is_rolled_out("v1.37.3") is True
+
+
+@pytest.mark.parametrize(
+    "observed,machines,expected",
+    [
+        (1, 3, fields.ClusterStatus.UPDATE_IN_PROGRESS),
+        # One machine too many, it is being deleted
+        (2, 4, fields.ClusterStatus.UPDATE_IN_PROGRESS),
+        (2, 3, fields.ClusterStatus.UPDATE_COMPLETE),
+    ],
+)
+def test_update_nodegroups_status_resize(
+    context, mocker, ubuntu_driver, observed, machines, expected
+):
+    ubuntu_driver.k8s_api = mocker.Mock()
+    cluster = mocker.Mock(stack_id="kube-abcde")
+    node_group = mocker.Mock(
+        role="worker", status=fields.ClusterStatus.UPDATE_IN_PROGRESS
+    )
+    node_group.name = "default-worker"
+    cluster.nodegroups = [node_group]
+
+    capi_cluster = mocker.patch(
+        "magnum_cluster_api.objects.Cluster.for_magnum_cluster_or_none"
+    ).return_value
+    capi_cluster.obj = {"spec": {"topology": {"version": "v1.37.3"}}}
+    capi_cluster.get_machine_deployment_spec.return_value = {
+        "metadata": {},
+        "replicas": 3,
+        "variables": {
+            "overrides": [
+                {"name": "imageUUID", "value": "image"},
+                {"name": "flavor", "value": "flavor"},
+            ]
+        },
+    }
+    mocker.patch(
+        "magnum_cluster_api.objects.MachineDeployment.for_node_group_or_none",
+        return_value=_machine_deployment(observed=observed),
+    )
+    machine = mocker.Mock(obj={"spec": {"image": {"id": "image"}, "flavor": "flavor"}})
+    mocker.patch(
+        "magnum_cluster_api.objects.OpenStackMachine.objects"
+    ).return_value.filter.return_value = [machine] * machines
+
+    ubuntu_driver.update_nodegroups_status(context, cluster)
+
+    assert node_group.status == expected
+
+
+@pytest.mark.parametrize(
+    "status,version,expected",
+    [
+        ({}, "v1.37.3", fields.ClusterStatus.CREATE_COMPLETE),
+        ({"readyReplicas": 1}, "v1.37.3", fields.ClusterStatus.CREATE_IN_PROGRESS),
+        ({"observedGeneration": 0}, "v1.37.3", fields.ClusterStatus.CREATE_IN_PROGRESS),
+        ({}, "v1.36.7", fields.ClusterStatus.CREATE_IN_PROGRESS),
+    ],
+)
+def test_update_cluster_control_plane_status_waits_for_every_node(
+    context, mocker, ubuntu_driver, status, version, expected
+):
+    ubuntu_driver.k8s_api = mocker.Mock()
+    cluster = mocker.Mock()
+    cluster.default_ng_master = mocker.Mock(
+        node_count=3, status=fields.ClusterStatus.CREATE_IN_PROGRESS
+    )
+    mocker.patch(
+        "magnum_cluster_api.objects.Cluster.for_magnum_cluster_or_none"
+    ).return_value.obj = {"spec": {"topology": {"version": "v1.37.3"}}}
+    mocker.patch(
+        "magnum_cluster_api.resources.get_kubeadm_control_plane"
+    ).return_value.obj = {
+        "metadata": {"generation": 1},
+        "spec": {"version": version},
+        "status": {
+            "observedGeneration": 1,
+            "ready": True,
+            "replicas": 3,
+            "updatedReplicas": 3,
+            "readyReplicas": 3,
+            **status,
+        },
+    }
+
+    ubuntu_driver.update_cluster_control_plane_status(context, cluster)
+
+    assert cluster.default_ng_master.status == expected

@@ -288,6 +288,31 @@ def get_node_bootstrap(
     }
 
 
+def get_server_metadata(
+    cluster: magnum_objects.Cluster,
+    role: str,
+    node_group_name: str,
+    labels: dict | None,
+) -> list[dict]:
+    """Build the Nova metadata of the servers of a node group.
+
+    The ``server_metadata`` label, a JSON object of strings, is passed through.
+    The ``magnum_`` keys say which cluster and node group a server belongs to,
+    so the label cannot set them.
+    """
+    metadata = validate_server_metadata(labels)
+    metadata.update(
+        {
+            "magnum_cluster_uuid": cluster.uuid,
+            "magnum_nodegroup": node_group_name,
+            "magnum_role": role,
+        }
+    )
+
+    # Sorted, so that the same metadata never rolls the machines.
+    return [{"key": key, "value": metadata[key]} for key in sorted(metadata)]
+
+
 def get_auto_scaling_enabled(cluster: magnum_objects.Cluster) -> bool:
     return get_cluster_label_as_bool(cluster, "auto_scaling_enabled", False)
 
@@ -578,6 +603,36 @@ def validate_kube_tag(labels: dict | None, required: bool = True) -> str | None:
     return kube_tag
 
 
+def validate_server_metadata(labels: dict | None) -> dict:
+    """Parse the ``server_metadata`` label, within the limits of Nova."""
+    value = (labels or {}).get("server_metadata")
+    if not value:
+        return {}
+
+    try:
+        metadata = json.loads(value)
+    except (TypeError, ValueError):
+        raise mcapi_exceptions.InvalidServerMetadata(reason="it is not valid JSON")
+    if not isinstance(metadata, dict):
+        raise mcapi_exceptions.InvalidServerMetadata(reason="it is not a JSON object")
+
+    for key, item in metadata.items():
+        if re.fullmatch(r"[a-zA-Z0-9\-_:. ]{1,255}", key) is None:
+            raise mcapi_exceptions.InvalidServerMetadata(
+                reason=f"key {key!r} is not accepted by Nova"
+            )
+        if key.startswith("magnum_"):
+            raise mcapi_exceptions.InvalidServerMetadata(
+                reason=f"key {key!r} is reserved, it starts with magnum_"
+            )
+        if not isinstance(item, str) or len(item) > 255:
+            raise mcapi_exceptions.InvalidServerMetadata(
+                reason=f"the value of {key!r} is not a string of at most 255 characters"
+            )
+
+    return metadata
+
+
 def validate_cluster(
     ctx: context.RequestContext,
     cluster: magnum_objects.Cluster,
@@ -588,6 +643,8 @@ def validate_cluster(
 
     # Check required kube_tag label
     validate_kube_tag(cluster.labels)
+
+    validate_server_metadata(cluster.labels)
 
     # Check master count
     effective_master_count = (
@@ -632,6 +689,7 @@ def validate_nodegroup_name(nodegroup: magnum_objects.NodeGroup):
 
 def validate_nodegroup(nodegroup: magnum_objects.NodeGroup):
     validate_nodegroup_name(nodegroup)
+    validate_server_metadata(nodegroup.labels)
 
 
 def get_operating_system(cluster: magnum_objects.Cluster):

@@ -788,3 +788,25 @@ def test_validate_nodegroup_name_invalid(name):
     with pytest.raises(exceptions.MachineInvalidName) as exc_info:
         utils.validate_nodegroup_name(ng)
     assert exc_info.value.code == 400
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a=b",
+        '["a"]',
+        '{"a": 1}',
+        '{"a": "%s"}' % ("x" * 256),
+        '{"": "b"}',
+        '{"a/b": "c"}',
+        '{"magnum_cluster_uuid": "someone-else"}',
+    ],
+)
+def test_validate_server_metadata_rejects(value):
+    with pytest.raises(exceptions.InvalidServerMetadata):
+        utils.validate_server_metadata({"server_metadata": value})
+
+
+@pytest.mark.parametrize("labels", [None, {}, {"server_metadata": ""}])
+def test_validate_server_metadata_is_optional(labels):
+    assert utils.validate_server_metadata(labels) == {}

@@ -12,6 +12,7 @@
 # License for the specific language governing permissions and limitations
 # under the License.
 
+import subprocess
 from unittest import mock
 
 import pytest
@@ -330,7 +331,11 @@ class TestNodeImageRuntimeHandlers:
             "kata_handlers": "kata,kata-clh,kata-dragonball,kata-qemu",
         }
         assert resources.node_image_runtime_handlers(image) == (
-            "gvisor", "kata", "kata-clh", "kata-dragonball", "kata-qemu",
+            "gvisor",
+            "kata",
+            "kata-clh",
+            "kata-dragonball",
+            "kata-qemu",
         )
 
     def test_properties_dict_is_read_too(self):
@@ -350,3 +355,56 @@ class TestNodeImageRuntimeHandlers:
         handlers = resources.node_image_runtime_handlers({"k8s_version": "1.34.1"})
         assert "kata" not in handlers
         assert "gvisor" in handlers and "kata-qemu" in handlers
+
+
+def test_cluster_autoscaler_stays_in_its_namespace(context, mocker):
+    execute = mocker.patch("oslo_concurrency.processutils.execute")
+    cluster = utils.get_test_cluster(context, labels={"kube_tag": "v1.37.3"})
+
+    resources.ClusterAutoscalerHelmRelease(None, cluster).apply()
+    args = list(execute.call_args.args)
+    chart = next(arg for arg in args if arg.endswith("cluster-autoscaler/"))
+    manifests = list(
+        yaml.safe_load_all(
+            subprocess.run(
+                ["helm", "template", "x", chart, "-n", "magnum-system", "-f", "-"],
+                input=execute.call_args.kwargs["process_input"],
+                capture_output=True,
+                check=True,
+                text=True,
+            ).stdout
+        )
+    )
+
+    kinds = {m["kind"] for m in manifests if m}
+    assert not any(kind.startswith("Cluster") for kind in kinds)
+
+    role = next(m for m in manifests if m and m["kind"] == "Role")
+    assert "openstackmachinetemplates" in [
+        r for rule in role["rules"] for r in rule["resources"]
+    ]
+
+    deployment = next(m for m in manifests if m and m["kind"] == "Deployment")
+    assert (
+        "--node-group-auto-discovery=clusterapi:"
+        f"clusterName={cluster.stack_id},namespace=magnum-system"
+        in deployment["spec"]["template"]["spec"]["containers"][0]["command"]
+    )
+
+
+def test_new_machine_deployment_describes_itself_in_server_metadata(context, mocker):
+    cluster = utils.get_test_cluster(context, labels={})
+    node_group = utils.get_test_nodegroup(
+        context, name="pool2", labels={"server_metadata": '{"tier": "gold"}'}
+    )
+    _patch_new_machine_deployment_dependencies(mocker)
+
+    md = resources.mutate_machine_deployment(context, cluster, node_group)
+
+    variables = {v["name"]: v["value"] for v in md["variables"]["overrides"]}
+    assert variables["serverMetadata"] == [
+        {"key": "magnum_cluster_uuid", "value": cluster.uuid},
+        {"key": "magnum_nodegroup", "value": "pool2"},
+        {"key": "magnum_role", "value": node_group.role},
+        {"key": "tier", "value": "gold"},
+    ]

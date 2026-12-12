@@ -358,6 +358,16 @@ is often accomplished by deploying a driver on each node.
 
    Default value: `false`
 
+* `server_metadata`
+
+    Nova metadata to set on the servers of the cluster, a JSON object of strings
+    such as `{"cost-center": "42"}`. Controlplane servers use the cluster label
+    while other servers use the label of their node group. Keys starting with
+    `magnum_` are reserved: every server gets `magnum_cluster_uuid`,
+    `magnum_nodegroup` and `magnum_role`.
+
+   Default value: ``
+
 * `server_group_policies`
 
     Specify the server group policies. A server group is created for each cluster node group.

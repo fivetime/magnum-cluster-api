@@ -72,6 +72,10 @@ class KubeTagRequired(exception.InvalidParameterValue):
     )
 
 
+class InvalidServerMetadata(exception.InvalidParameterValue):
+    message = _("Invalid 'server_metadata' label: %(reason)s.")
+
+
 class InvalidKubeTag(exception.InvalidParameterValue):
     message = _(
         "Invalid 'kube_tag' label. "
