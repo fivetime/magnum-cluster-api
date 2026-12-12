@@ -306,11 +306,12 @@ class BaseDriver(driver.Driver):
                     continue
 
             # NOTE(oleks): To avoid autoscaler crashes, we deploy it after the
-            #              cluster api endpoint is reachable.
-            if (
-                cluster.status == fields.ClusterStatus.CREATE_IN_PROGRESS
-                and utils.get_auto_scaling_enabled(cluster)
-            ):
+            #              cluster api endpoint is reachable.  The first node group
+            #              that scales can also be added to an existing cluster.
+            if cluster.status in (
+                fields.ClusterStatus.CREATE_IN_PROGRESS,
+                fields.ClusterStatus.UPDATE_IN_PROGRESS,
+            ) and utils.has_auto_scaling_node_group(cluster):
                 resources.ClusterAutoscalerHelmRelease(self.k8s_api, cluster).apply()
 
             if cluster.status == fields.ClusterStatus.CREATE_IN_PROGRESS:
@@ -821,6 +822,12 @@ class BaseDriver(driver.Driver):
             #               gone if we get `exc.HTTPNotFound` so we raise it here to
             #               let it destroy the node group.
             raise exc.HTTPNotFound()
+
+        # NOTE: The autoscaler goes with the last node group that it manages.
+        if utils.get_node_group_auto_scaling_enabled(
+            cluster, nodegroup
+        ) and not utils.has_auto_scaling_node_group(cluster, ignore=nodegroup.uuid):
+            resources.ClusterAutoscalerHelmRelease(self.k8s_api, cluster).delete()
 
         del cluster_resource.obj["spec"]["topology"]["workers"]["machineDeployments"][
             md_index

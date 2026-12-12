@@ -257,8 +257,22 @@ is often accomplished by deploying a driver on each node.
 
 * `auto_scaling_enabled`
 
-   Enable auto-scaling for the cluster.  This will automatically scale the
-   cluster up and down based on the number of pods running in the cluster.
+   Let the cluster autoscaler add nodes when pods cannot be scheduled, and remove
+   nodes that are not needed.  Removing a node evicts its pods.
+
+   The label can be set on a cluster or on a node group, and the one of the node
+   group wins.  To keep the nodes of a cluster fixed and scale only some extra
+   ones, leave the label off the cluster and add a node group that has it:
+
+   ```console
+   $ openstack coe nodegroup create my-cluster elastic --node-count 1 \
+       --min-nodes 1 --max-nodes 5 --merge-labels \
+       --labels auto_scaling_enabled=true
+   ```
+
+   This also works for a cluster that already exists.  The label of a node group
+   cannot be changed later, and a node group that scales starts with its minimum
+   number of nodes.  Do not resize it by hand: change its minimum and maximum.
 
    Default value: `false`
 

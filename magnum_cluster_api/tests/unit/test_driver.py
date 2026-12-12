@@ -27,7 +27,7 @@ from oslo_serialization import base64, jsonutils  # type: ignore
 from oslo_utils import uuidutils  # type: ignore
 from responses import matchers
 
-from magnum_cluster_api import driver, exceptions, objects, resources
+from magnum_cluster_api import driver, exceptions, monitor, objects, resources
 
 
 def test_base_driver_does_not_need_trust():
@@ -146,6 +146,8 @@ class TestDriver:
             "magnum_cluster_api.utils.lookup_image",
             return_value={"id": uuidutils.generate_uuid()},
         )
+
+        mocker.patch("magnum_cluster_api.resources.ClusterAutoscalerHelmRelease")
 
     def _assert_node_group_status(self, expected_status):
         assert self.node_group.status == expected_status
@@ -977,3 +979,123 @@ def test_update_cluster_control_plane_status_waits_for_every_node(
     ubuntu_driver.update_cluster_control_plane_status(context, cluster)
 
     assert cluster.default_ng_master.status == expected
+
+
+def _node_group(mocker, name, labels=None, role="worker", status="CREATE_COMPLETE"):
+    node_group = mocker.Mock(
+        uuid=f"{name}-uuid", role=role, labels=labels or {}, status=status
+    )
+    node_group.name = name
+    return node_group
+
+
+ELASTIC = {"auto_scaling_enabled": "true"}
+
+
+@pytest.mark.parametrize("status", ["CREATE_IN_PROGRESS", "UPDATE_IN_PROGRESS"])
+@pytest.mark.parametrize("elastic", [True, False])
+def test_update_cluster_status_installs_autoscaler_for_elastic_node_group(
+    mocker, status, elastic
+):
+    drv = driver.UbuntuDriver()
+    drv.k8s_api = mocker.Mock()
+    drv.rust_driver = mocker.Mock()
+    drv._kube_client = mocker.Mock()
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+    autoscaler = mocker.patch(
+        "magnum_cluster_api.resources.ClusterAutoscalerHelmRelease"
+    )
+    capi_cluster = mocker.patch(
+        "magnum_cluster_api.resources.Cluster"
+    ).return_value.get_or_none.return_value
+    capi_cluster.obj = {
+        "spec": {
+            "controlPlaneEndpoint": {"host": "192.0.2.1", "port": 6443},
+            "topology": {"version": "v1.37.3"},
+        },
+        "status": {
+            "conditions": [
+                {"type": t, "status": "True"}
+                for t in ("ControlPlaneReady", "InfrastructureReady", "Ready")
+            ]
+        },
+    }
+    master = _node_group(mocker, "default-master", role="master")
+    workers = [
+        _node_group(mocker, "default-worker"),
+        _node_group(mocker, "extra", labels=ELASTIC if elastic else {}),
+    ]
+    mocker.patch.object(
+        drv, "update_cluster_control_plane_status", return_value=master
+    )
+    mocker.patch.object(drv, "update_nodegroups_status", return_value=workers)
+    cluster = mocker.Mock(
+        uuid="cluster-uuid", labels={}, status=status, nodegroups=[master, *workers]
+    )
+
+    drv.update_cluster_status(mocker.Mock(), cluster)
+
+    assert autoscaler.return_value.apply.called is elastic
+    assert cluster.status == status.replace("IN_PROGRESS", "COMPLETE")
+
+
+@pytest.mark.parametrize(
+    "deleted,others,removed",
+    [
+        (ELASTIC, [({}, "CREATE_COMPLETE")], True),
+        (ELASTIC, [(ELASTIC, "CREATE_COMPLETE")], False),
+        (ELASTIC, [(ELASTIC, "DELETE_IN_PROGRESS")], True),
+        ({}, [({}, "CREATE_COMPLETE")], False),
+    ],
+)
+def test_delete_nodegroup_removes_autoscaler_with_last_elastic_node_group(
+    mocker, deleted, others, removed
+):
+    drv = driver.UbuntuDriver()
+    drv.k8s_api = mocker.Mock()
+    drv.rust_driver = mocker.Mock()
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    mocker.patch("magnum_cluster_api.utils.kube_apply_patch")
+    autoscaler = mocker.patch(
+        "magnum_cluster_api.resources.ClusterAutoscalerHelmRelease"
+    )
+    capi_cluster = mocker.patch(
+        "magnum_cluster_api.objects.Cluster"
+    ).for_magnum_cluster.return_value
+    capi_cluster.obj = {
+        "spec": {"topology": {"workers": {"machineDeployments": [{"name": "extra"}]}}}
+    }
+    capi_cluster.get_machine_deployment_index.return_value = 0
+    node_group = _node_group(mocker, "extra", labels=deleted)
+    cluster = mocker.Mock(
+        uuid="cluster-uuid",
+        labels={},
+        nodegroups=[node_group]
+        + [
+            _node_group(mocker, f"other-{i}", labels=labels, status=status)
+            for i, (labels, status) in enumerate(others)
+        ],
+    )
+
+    drv.delete_nodegroup(mocker.Mock(), cluster, node_group)
+
+    assert autoscaler.return_value.delete.called is removed
+
+
+def test_monitor_polls_only_elastic_node_groups(mocker):
+    mocker.patch("magnum_cluster_api.clients.get_pykube_api")
+    md = mocker.Mock(obj={"spec": {"replicas": 5}})
+    mocker.patch(
+        "magnum_cluster_api.objects.MachineDeployment.for_node_group_or_none",
+        return_value=md,
+    )
+    fixed = _node_group(mocker, "default-worker")
+    fixed.node_count = 2
+    extra = _node_group(mocker, "extra", labels=ELASTIC)
+    extra.node_count = 1
+    cluster = mocker.Mock(labels={}, nodegroups=[fixed, extra])
+
+    monitor.Monitor(mocker.Mock(), cluster).poll_nodegroup_replicas()
+
+    assert (fixed.node_count, extra.node_count) == (2, 5)

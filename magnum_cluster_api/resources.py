@@ -867,7 +867,9 @@ def mutate_machine_deployment(
     if machine_deployment is None:
         machine_deployment = {}
 
-    auto_scaling_enabled = utils.get_auto_scaling_enabled(cluster)
+    auto_scaling_enabled = utils.get_node_group_auto_scaling_enabled(
+        cluster, node_group
+    )
 
     machine_deployment.setdefault(
         "metadata",
@@ -1491,7 +1493,7 @@ def apply_cluster_from_magnum_cluster(
     LegacyClusterResourcesSecret(context, api, pykube_api, cluster).apply()
     CloudProviderClusterResourcesSecret(context, api, pykube_api, cluster).apply()
 
-    if not skip_auto_scaling_release and utils.get_auto_scaling_enabled(cluster):
+    if not skip_auto_scaling_release and utils.has_auto_scaling_node_group(cluster):
         ClusterAutoscalerHelmRelease(api, cluster).apply()
 
 

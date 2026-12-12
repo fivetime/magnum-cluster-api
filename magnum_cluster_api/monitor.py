@@ -30,12 +30,12 @@ class Monitor(monitors.MonitorBase):
 
     def poll_nodegroup_replicas(self):
         """
-        Poll the number of replicas of each nodegroup in the cluster when autoscaling enabled.
+        Poll the number of replicas of each nodegroup that the autoscaler manages.
         """
         k8s_api = clients.get_pykube_api()
-        if not utils.get_auto_scaling_enabled(self.cluster):
-            return
         for node_group in self.cluster.nodegroups:
+            if not utils.get_node_group_auto_scaling_enabled(self.cluster, node_group):
+                continue
             md = objects.MachineDeployment.for_node_group_or_none(
                 k8s_api, self.cluster, node_group
             )

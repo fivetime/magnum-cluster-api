@@ -317,6 +317,38 @@ def get_auto_scaling_enabled(cluster: magnum_objects.Cluster) -> bool:
     return get_cluster_label_as_bool(cluster, "auto_scaling_enabled", False)
 
 
+def get_node_group_auto_scaling_enabled(
+    cluster: magnum_objects.Cluster, node_group: magnum_objects.NodeGroup
+) -> bool:
+    """
+    Tell if the autoscaler manages the size of a node group.
+
+    The label of the node group wins over the one of the cluster, so a cluster can
+    mix node groups of a fixed size with node groups that scale.
+    """
+    if node_group.role == "master":
+        return False
+    if "auto_scaling_enabled" in (node_group.labels or {}):
+        return get_node_group_label_as_bool(node_group, "auto_scaling_enabled", False)
+    return get_auto_scaling_enabled(cluster)
+
+
+def has_auto_scaling_node_group(
+    cluster: magnum_objects.Cluster, ignore: typing.Optional[str] = None
+) -> bool:
+    """
+    Tell if the cluster needs an autoscaler.
+
+    Node groups that are going away, and the one with the UUID `ignore`, do not count.
+    """
+    return any(
+        get_node_group_auto_scaling_enabled(cluster, node_group)
+        for node_group in cluster.nodegroups
+        if node_group.uuid != ignore
+        and not (node_group.status or "").startswith("DELETE_")
+    )
+
+
 def get_auto_healing_enabled(cluster: magnum_objects.Cluster) -> bool:
     return get_cluster_label_as_bool(cluster, "auto_healing_enabled", True)
 

@@ -408,3 +408,33 @@ def test_new_machine_deployment_describes_itself_in_server_metadata(context, moc
         {"key": "magnum_role", "value": node_group.role},
         {"key": "tier", "value": "gold"},
     ]
+
+
+@pytest.mark.parametrize(
+    "cluster_labels,node_group_labels,scales",
+    [
+        ({}, {}, False),
+        ({}, {"auto_scaling_enabled": "true"}, True),
+        ({"auto_scaling_enabled": "true"}, {}, True),
+        ({"auto_scaling_enabled": "true"}, {"auto_scaling_enabled": "false"}, False),
+    ],
+)
+def test_machine_deployment_scales_per_node_group(
+    context, mocker, cluster_labels, node_group_labels, scales
+):
+    cluster = utils.get_test_cluster(context, labels=cluster_labels)
+    node_group = utils.get_test_nodegroup(context, labels=node_group_labels)
+    node_group.node_count = 2
+    node_group.min_node_count = 1
+    node_group.max_node_count = 3
+    _patch_new_machine_deployment_dependencies(mocker)
+
+    md = resources.mutate_machine_deployment(context, cluster, node_group)
+
+    if scales:
+        assert "replicas" not in md
+        assert md["metadata"]["annotations"][resources.AUTOSCALE_ANNOTATION_MIN] == "1"
+        assert md["metadata"]["annotations"][resources.AUTOSCALE_ANNOTATION_MAX] == "3"
+    else:
+        assert md["replicas"] == 2
+        assert md["metadata"]["annotations"] == {}
