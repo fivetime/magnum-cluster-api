@@ -17,12 +17,15 @@ import textwrap
 import types
 from unittest import mock
 
+import keystoneauth1.noauth
+import keystoneauth1.session
 import pykube
 import pytest
 import responses
 from eventlet import tpool  # type: ignore
 from magnum.common import exception
 from magnum.tests.unit.objects import utils as magnum_test_utils  # type: ignore
+from openstack import connection as sdk_connection
 from openstack.load_balancer.v2 import load_balancer as sdk_load_balancer
 from oslo_serialization import base64, jsonutils
 from oslo_utils import uuidutils
@@ -383,6 +386,55 @@ class TestUtils(base.BaseTestCase):
             context,
             fixed_network,
         )
+
+
+@responses.activate
+def test_delete_ingress_secrets(mocker):
+    url = "http://barbican.example.com/v1/secrets"
+    names = {
+        "a": "kube_ingress_cluster-id_default_web_tls_0123456789abcdef",
+        "b": "kube_ingress_other-cluster_default_web_tls_0123456789abcdef",
+        "c": "kube_ingress_cluster-id2_default_web_tls",
+        "d": "my-secret",
+        "e": None,
+    }
+    secrets = [
+        {"name": name, "secret_ref": f"{url}/{secret_id}"}
+        for secret_id, name in names.items()
+    ]
+    version = {
+        "id": "v1",
+        "status": "CURRENT",
+        "links": [{"rel": "self", "href": "http://barbican.example.com/v1/"}],
+    }
+    responses.get("http://barbican.example.com/v1", json={"version": version})
+    responses.get(url, json={"secrets": secrets, "total": len(secrets)})
+    deletion = responses.delete(f"{url}/a", status=204)
+    key_manager = sdk_connection.Connection(
+        session=keystoneauth1.session.Session(auth=keystoneauth1.noauth.NoAuth()),
+        key_manager_endpoint_override="http://barbican.example.com/v1",
+    ).key_manager
+    mocker.patch(
+        "magnum_cluster_api.clients.get_openstack_api"
+    ).return_value.key_manager.return_value = key_manager
+    warning = mocker.patch("magnum_cluster_api.utils.LOG.warning")
+
+    utils.delete_ingress_secrets(mocker.Mock(), mocker.Mock(uuid="cluster-id"))
+
+    warning.assert_not_called()
+    assert deletion.call_count == 1
+    assert [c.request.url for c in responses.calls if c.request.method == "DELETE"] == [
+        f"{url}/a"
+    ]
+
+
+@pytest.mark.parametrize("error", [None, Exception("no")])
+def test_delete_ingress_secrets_does_not_block_deletion(mocker, error):
+    mocker.patch(
+        "magnum_cluster_api.clients.get_openstack_api"
+    ).return_value.key_manager = mocker.Mock(return_value=None, side_effect=error)
+
+    utils.delete_ingress_secrets(mocker.Mock(), mocker.Mock(uuid="cluster-id"))
 
 
 def test_delete_loadbalancers(mocker):

@@ -477,6 +477,7 @@ def test_hosted_control_plane(
 def test_delete(mocker, context, magnum_driver, cluster, capi_cluster, compute, frozen):
     calls = []
     mocker.patch("magnum_cluster_api.utils.delete_loadbalancers")
+    mocker.patch("magnum_cluster_api.utils.delete_ingress_secrets")
     mocker.patch("magnum_cluster_api.resources.ClusterAutoscalerHelmRelease")
     magnum_driver._kube_client = mocker.Mock()
     magnum_driver.rust_driver = mocker.Mock()

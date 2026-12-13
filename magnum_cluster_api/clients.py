@@ -28,6 +28,7 @@ class OpenStackClients(clients.OpenStackClients):
     def __init__(self, context):
         super(OpenStackClients, self).__init__(context)
         self._compute = None
+        self._key_manager = None
         self._manila = None
 
     @staticmethod
@@ -128,6 +129,27 @@ class OpenStackClients(clients.OpenStackClients):
             compute_endpoint_override=endpoint,
         ).compute
         return self._compute
+
+    @exception.wrap_keystone_exception
+    def key_manager(self):
+        """Return an openstacksdk key manager proxy, None without Barbican.
+
+        As with compute(), barbican() differs between the Magnum releases.
+        """
+        if self._key_manager:
+            return self._key_manager
+        endpoint = self.url_for(
+            service_type="key-manager",
+            interface=self._get_client_option("barbican", "endpoint_type"),
+            region_name=self._get_client_option("barbican", "region_name"),
+        )
+        if not endpoint:
+            return None
+        self._key_manager = sdk_connection.Connection(
+            session=self.keystone().session,
+            key_manager_endpoint_override=endpoint,
+        ).key_manager
+        return self._key_manager
 
     def list_flavors(self):
         return list(self.compute().flavors())

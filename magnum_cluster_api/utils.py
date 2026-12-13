@@ -35,6 +35,7 @@ from openstack.load_balancer.v2 import (
     load_balancer as sdk_load_balancer,  # type: ignore
 )
 from oslo_config import cfg  # type: ignore
+from oslo_log import log as logging  # type: ignore
 from oslo_serialization import base64  # type: ignore
 from oslo_utils import strutils, uuidutils  # type: ignore
 from tenacity import retry, retry_if_exception_type
@@ -53,6 +54,7 @@ AVAILABLE_SERVER_GROUP_POLICIES = [
     "soft-anti-affinity",
 ]
 CONF = cfg.CONF
+LOG = logging.getLogger(__name__)
 
 
 g_server_group_cache = ServerGroupCache()
@@ -566,6 +568,32 @@ def delete_loadbalancers(ctx, cluster):
             _wait_for_sdk_loadbalancers_deleted(octavia_client, candidates)
     except Exception as e:
         raise exception.PreDeletionFailed(cluster_uuid=cluster.uuid, msg=str(e))
+
+
+def delete_ingress_secrets(ctx, cluster):
+    """Delete the certificates that octavia-ingress-controller stored in Barbican.
+
+    It deletes them along with an ingress, but when the cluster is deleted there is
+    nobody left to do it.  They don't keep anything from being deleted, so a failure
+    must not block the deletion of the cluster.
+    """
+    prefix = f"kube_ingress_{cluster.uuid}_"
+
+    try:
+        key_manager = clients.get_openstack_api(ctx).key_manager()
+        if key_manager is None:
+            return
+        for secret in list(key_manager.secrets()):
+            if (secret.name or "").startswith(prefix):
+                # NOTE: The id is the whole reference, with which the SDK builds a
+                #       wrong URL and takes the 404 for an already deleted secret.
+                key_manager.delete_secret(secret.secret_id, ignore_missing=True)
+    except Exception:
+        LOG.warning(
+            "Failed to delete the ingress certificates of cluster %s from Barbican",
+            cluster.uuid,
+            exc_info=True,
+        )
 
 
 def _get_loadbalancer_attr(lb, name):

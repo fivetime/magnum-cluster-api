@@ -762,6 +762,7 @@ def test_delete_cluster_without_kube_tag_skips_rust_driver(mocker, labels):
 
     mocker.patch("magnum_cluster_api.sync.ClusterLock")
     mocker.patch("magnum_cluster_api.utils.delete_loadbalancers")
+    mocker.patch("magnum_cluster_api.utils.delete_ingress_secrets")
     mock_cluster_res = mocker.patch("magnum_cluster_api.resources.Cluster")
     mock_autoscaler = mocker.patch(
         "magnum_cluster_api.resources.ClusterAutoscalerHelmRelease"
@@ -784,6 +785,7 @@ def test_delete_cluster_with_kube_tag_calls_rust_driver(mocker):
 
     mocker.patch("magnum_cluster_api.sync.ClusterLock")
     mocker.patch("magnum_cluster_api.utils.delete_loadbalancers")
+    mocker.patch("magnum_cluster_api.utils.delete_ingress_secrets")
     mocker.patch("magnum_cluster_api.resources.Cluster")
     mocker.patch("magnum_cluster_api.resources.ClusterAutoscalerHelmRelease")
 

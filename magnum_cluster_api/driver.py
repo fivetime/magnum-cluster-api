@@ -644,6 +644,7 @@ class BaseDriver(driver.Driver):
         #               https://github.com/kubernetes-sigs/cluster-api-provider-openstack/issues/842
         #               https://github.com/kubernetes-sigs/cluster-api-provider-openstack/pull/990
         utils.delete_loadbalancers(context, cluster)
+        utils.delete_ingress_secrets(context, cluster)
 
         freezer = None
         if getattr(cluster, "freeze", None):

@@ -14,6 +14,8 @@
 
 import types
 
+import pytest
+
 from magnum_cluster_api import clients
 
 
@@ -240,6 +242,26 @@ def test_compute_builds_sdk_proxy_from_nova_options(mocker):
         session=mocker.sentinel.session,
         compute_endpoint_override="https://nova.example.com/v2.1",
     )
+
+
+@pytest.mark.parametrize("endpoint", ["https://barbican.example.com", None])
+def test_key_manager(mocker, endpoint):
+    connection = mocker.patch("openstack.connection.Connection")
+    osc = make_openstack_clients(
+        mocker, keystone=types.SimpleNamespace(session=mocker.sentinel.session)
+    )
+    osc._key_manager = None
+    osc.url_for = mocker.Mock(return_value=endpoint)
+    mocker.patch.object(osc, "_get_client_option")
+
+    if endpoint is None:
+        assert osc.key_manager() is None
+        connection.assert_not_called()
+    else:
+        assert osc.key_manager() is connection.return_value.key_manager
+        connection.assert_called_once_with(
+            session=mocker.sentinel.session, key_manager_endpoint_override=endpoint
+        )
 
 
 def test_compute_ignores_magnum_nova_client(mocker):
