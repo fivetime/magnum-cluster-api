@@ -20,7 +20,7 @@ from importlib import resources as importlib_resources
 import pytest
 import yaml
 
-from magnum_cluster_api import image_utils
+from magnum_cluster_api import image_utils, resources
 
 
 @pytest.mark.parametrize(
@@ -51,3 +51,30 @@ def test_update_manifest_images(glob_path):
                     assert init_container["image"].startswith(repository)
                 for container in doc["spec"]["template"]["spec"]["containers"]:
                     assert container["image"].startswith(repository)
+
+
+def _default_calico_manifest():
+    manifests = importlib_resources.files("magnum_cluster_api") / "manifests"
+    return manifests, image_utils.update_manifest_images(
+        str(uuid.uuid4()), str(manifests / "calico" / f"{resources.CALICO_TAG}.yaml")
+    )
+
+
+def test_calico_images_are_in_the_list_for_node_images():
+    """The node images have the images of this list preloaded."""
+    manifests, data = _default_calico_manifest()
+    images = set()
+    for doc in yaml.safe_load_all(data):
+        if doc["kind"] in ("DaemonSet", "Deployment"):
+            spec = doc["spec"]["template"]["spec"]
+            for container in spec.get("initContainers", []) + spec["containers"]:
+                images.add(container["image"])
+
+    listed = (manifests / "cni-images.txt").read_text().splitlines()
+    assert sorted(images) == [i for i in listed if i.startswith("quay.io/calico/")]
+
+
+def test_default_calico_manifest_fits_in_a_secret():
+    """A Secret has at most 1 MiB, and the manifest shares it with other files."""
+    _, data = _default_calico_manifest()
+    assert len(data.encode()) < 900 * 1024

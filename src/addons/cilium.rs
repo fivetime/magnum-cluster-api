@@ -20,7 +20,6 @@ pub struct CiliumValues {
     envoy: CiliumEnvoyValues,
     #[serde(rename = "sessionAffinity")]
     session_affinity: Option<bool>,
-    etcd: CiliumEtcdValues,
     operator: CiliumOperatorValues,
     nodeinit: CiliumNodeInitValues,
     preflight: CiliumPreflightValues,
@@ -48,7 +47,6 @@ impl ClusterAddonValues for CiliumValues {
     //         values.hubble.ui.backend.image.into(),
     //         values.hubble.ui.frontend.image.into(),
     //         values.envoy.image.into(),
-    //         values.etcd.image.into(),
     //         values.operator.image.into(),
     //         values.nodeinit.image.into(),
     //         values.preflight.image.into(),
@@ -76,10 +74,12 @@ impl TryFrom<magnum::Cluster> for CiliumValues {
     fn try_from(cluster: magnum::Cluster) -> Result<Self, ClusterAddonValuesError> {
         let values = Self::defaults()?;
 
+        // NOTE: Only the images of Cilium itself have its version, the others
+        //       have the one that the chart was released with.
         Ok(Self {
             image: values
                 .image
-                .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                .using_cluster_tag::<Self>(&cluster, &cluster.labels.cilium_tag)?,
             cni: CiliumCNIValues {
                 chaining_mode: CiliumCNIChainingMode::PortMap,
             },
@@ -87,7 +87,7 @@ impl TryFrom<magnum::Cluster> for CiliumValues {
                 image: values
                     .certgen
                     .image
-                    .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                    .using_cluster::<Self>(&cluster, &values.certgen.image.tag)?,
             },
             hubble: CiliumHubbleValues {
                 enabled: values.hubble.enabled,
@@ -101,7 +101,7 @@ impl TryFrom<magnum::Cluster> for CiliumValues {
                         .hubble
                         .relay
                         .image
-                        .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                        .using_cluster_tag::<Self>(&cluster, &cluster.labels.cilium_tag)?,
                 },
                 ui: CiliumHubbleUiValues {
                     enabled: if cluster.labels.is_cilium_hubble_ui_enabled() {
@@ -115,15 +115,13 @@ impl TryFrom<magnum::Cluster> for CiliumValues {
                             .ui
                             .backend
                             .image
-                            .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                            .using_cluster::<Self>(&cluster, &values.hubble.ui.backend.image.tag)?,
                     },
                     frontend: CiliumHubbleUiFrontendValues {
-                        image: values
-                            .hubble
-                            .ui
-                            .frontend
-                            .image
-                            .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                        image: values.hubble.ui.frontend.image.using_cluster::<Self>(
+                            &cluster,
+                            &values.hubble.ui.frontend.image.tag,
+                        )?,
                     },
                 },
             },
@@ -143,7 +141,7 @@ impl TryFrom<magnum::Cluster> for CiliumValues {
                 image: values
                     .envoy
                     .image
-                    .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                    .using_cluster::<Self>(&cluster, &values.envoy.image.tag)?,
             },
             // NOTE(okozachenko): For users who run with kube-proxy (i.e. with Cilium's kube-proxy
             //                    replacement disabled), the ClusterIP service loadbalancing when a
@@ -152,29 +150,30 @@ impl TryFrom<magnum::Cluster> for CiliumValues {
             //                    https://github.com/cilium/cilium/issues/16197 is fixed). For this
             //                    case the session affinity support is disabled by default.
             session_affinity: Some(true),
-            etcd: CiliumEtcdValues {
-                image: values
-                    .etcd
-                    .image
-                    .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
-            },
             operator: CiliumOperatorValues {
                 image: values
                     .operator
                     .image
-                    .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                    .using_cluster_tag::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                // NOTE: The chart only tolerates the taints of a control plane since 1.17,
+                //       but nothing else can start before the operator, and the workers of
+                //       a hosted control plane have other taints when they join.
+                tolerations: vec![CiliumTolerationValues {
+                    key: None,
+                    operator: "Exists".into(),
+                }],
             },
             nodeinit: CiliumNodeInitValues {
                 image: values
                     .nodeinit
                     .image
-                    .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                    .using_cluster::<Self>(&cluster, &values.nodeinit.image.tag)?,
             },
             preflight: CiliumPreflightValues {
                 image: values
                     .preflight
                     .image
-                    .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                    .using_cluster_tag::<Self>(&cluster, &cluster.labels.cilium_tag)?,
             },
             clustermesh: CiliumClustermeshValues {
                 apiserver: CiliumClustermeshApiserverValues {
@@ -182,7 +181,7 @@ impl TryFrom<magnum::Cluster> for CiliumValues {
                         .clustermesh
                         .apiserver
                         .image
-                        .using_cluster::<Self>(&cluster, &cluster.labels.cilium_tag)?,
+                        .using_cluster_tag::<Self>(&cluster, &cluster.labels.cilium_tag)?,
                 },
             },
         })
@@ -276,13 +275,16 @@ struct CiliumEnvoyValues {
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
-struct CiliumEtcdValues {
+struct CiliumOperatorValues {
     image: ImageDetails,
+    tolerations: Vec<CiliumTolerationValues>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
-struct CiliumOperatorValues {
-    image: ImageDetails,
+struct CiliumTolerationValues {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    operator: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -358,8 +360,6 @@ mod tests {
     //                 .expect("failed to parse image"),
     //             DockerImage::parse("quay.io/cilium/hubble-ui").expect("failed to parse image"),
     //             DockerImage::parse("quay.io/cilium/cilium-envoy").expect("failed to parse image"),
-    //             DockerImage::parse("quay.io/cilium/cilium-etcd-operator")
-    //                 .expect("failed to parse image"),
     //             DockerImage::parse("quay.io/cilium/operator").expect("failed to parse image"),
     //             DockerImage::parse("quay.io/cilium/startup-script").expect("failed to parse image"),
     //             DockerImage::parse("quay.io/cilium/cilium").expect("failed to parse image"),
@@ -395,7 +395,7 @@ mod tests {
             values.certgen.image,
             ImageDetails {
                 repository: "quay.io/cilium/certgen".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "v0.4.14".to_string(),
                 use_digest: Some(true),
             }
         );
@@ -411,7 +411,7 @@ mod tests {
             values.hubble.ui.backend.image,
             ImageDetails {
                 repository: "quay.io/cilium/hubble-ui-backend".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "v0.13.6".to_string(),
                 use_digest: Some(true),
             }
         );
@@ -419,7 +419,7 @@ mod tests {
             values.hubble.ui.frontend.image,
             ImageDetails {
                 repository: "quay.io/cilium/hubble-ui".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "v0.13.6".to_string(),
                 use_digest: Some(true),
             }
         );
@@ -427,15 +427,7 @@ mod tests {
             values.envoy.image,
             ImageDetails {
                 repository: "quay.io/cilium/cilium-envoy".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
-                use_digest: Some(true),
-            }
-        );
-        assert_eq!(
-            values.etcd.image,
-            ImageDetails {
-                repository: "quay.io/cilium/cilium-etcd-operator".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "v1.39.6-1794557904-dee711ff0e84b106edd0abcdd71961af1b870359".to_string(),
                 use_digest: Some(true),
             }
         );
@@ -451,7 +443,7 @@ mod tests {
             values.nodeinit.image,
             ImageDetails {
                 repository: "quay.io/cilium/startup-script".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "1782916218-36ae25f".to_string(),
                 use_digest: Some(true),
             }
         );
@@ -501,7 +493,7 @@ mod tests {
             values.certgen.image,
             ImageDetails {
                 repository: "registry.example.com/cilium-certgen".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "v0.4.14".to_string(),
                 use_digest: Some(false),
             }
         );
@@ -517,7 +509,7 @@ mod tests {
             values.hubble.ui.backend.image,
             ImageDetails {
                 repository: "registry.example.com/cilium-hubble-ui-backend".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "v0.13.6".to_string(),
                 use_digest: Some(false),
             }
         );
@@ -525,7 +517,7 @@ mod tests {
             values.hubble.ui.frontend.image,
             ImageDetails {
                 repository: "registry.example.com/cilium-hubble-ui".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "v0.13.6".to_string(),
                 use_digest: Some(false),
             }
         );
@@ -533,15 +525,7 @@ mod tests {
             values.envoy.image,
             ImageDetails {
                 repository: "registry.example.com/cilium-cilium-envoy".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
-                use_digest: Some(false),
-            }
-        );
-        assert_eq!(
-            values.etcd.image,
-            ImageDetails {
-                repository: "registry.example.com/cilium-cilium-etcd-operator".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "v1.39.6-1794557904-dee711ff0e84b106edd0abcdd71961af1b870359".to_string(),
                 use_digest: Some(false),
             }
         );
@@ -557,7 +541,7 @@ mod tests {
             values.nodeinit.image,
             ImageDetails {
                 repository: "registry.example.com/cilium-startup-script".to_string(),
-                tag: cluster.labels.cilium_tag.clone(),
+                tag: "1782916218-36ae25f".to_string(),
                 use_digest: Some(false),
             }
         );
@@ -593,6 +577,72 @@ mod tests {
 
         let addon = Addon::new(cluster.clone());
         addon.manifests().expect("failed to get manifests");
+    }
+
+    fn rendered_images(labels: magnum::ClusterLabels) -> Vec<String> {
+        let cluster = magnum::Cluster {
+            uuid: "sample-uuid".to_string(),
+            labels,
+            stack_id: "kube-abcde".to_string().into(),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: "cilium".to_string(),
+            },
+            ..Default::default()
+        };
+        let manifests = Addon::new(cluster)
+            .manifests()
+            .expect("failed to get manifests");
+
+        let mut images: Vec<String> = manifests["cilium.yaml"]
+            .lines()
+            .filter_map(|line| line.trim().trim_start_matches("- ").strip_prefix("image: "))
+            .map(|image| image.trim_matches('"').to_string())
+            .collect();
+        images.sort();
+        images.dedup();
+        images
+    }
+
+    // The node images have the images of this list preloaded.
+    #[test]
+    fn test_rendered_images_are_in_the_list_for_node_images() {
+        let listed: Vec<&str> = include_str!("../../magnum_cluster_api/manifests/cni-images.txt")
+            .lines()
+            .filter(|image| image.starts_with("quay.io/cilium/"))
+            .collect();
+
+        assert_eq!(
+            rendered_images(magnum::ClusterLabels::builder().build()),
+            listed
+        );
+    }
+
+    #[test]
+    fn test_rendered_images_with_another_tag() {
+        let images = rendered_images(
+            magnum::ClusterLabels::builder()
+                .cilium_tag("v1.20.4".to_owned())
+                .build(),
+        );
+
+        // The digests in the chart are those of another version.
+        assert!(images.contains(&"quay.io/cilium/cilium:v1.20.4".to_string()));
+        assert!(images.contains(&"quay.io/cilium/operator-generic:v1.20.4".to_string()));
+    }
+
+    #[test]
+    fn test_operator_tolerates_every_taint() {
+        let values: CiliumValues = magnum::Cluster {
+            labels: magnum::ClusterLabels::builder().build(),
+            ..Default::default()
+        }
+        .try_into()
+        .expect("failed to create values");
+
+        assert_eq!(
+            serde_yaml::to_string(&values.operator.tolerations).unwrap(),
+            "- operator: Exists\n"
+        );
     }
 
     #[test]

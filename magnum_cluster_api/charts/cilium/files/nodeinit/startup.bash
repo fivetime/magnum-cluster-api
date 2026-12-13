@@ -24,11 +24,13 @@ fi
 {{- end }}
 
 {{- if .Values.nodeinit.reconfigureKubelet }}
-# Check if we're running on a GKE containerd flavor as indicated by the presence
-# of the '--container-runtime-endpoint' flag in '/etc/default/kubelet'.
+# Check if we're running on GKE, identified by the
+# presence of the kubelet binary at GKE_KUBERNETES_BIN_DIR.
 GKE_KUBERNETES_BIN_DIR="/home/kubernetes/bin"
 KUBELET_DEFAULTS_FILE="/etc/default/kubelet"
-if [[ -f "${GKE_KUBERNETES_BIN_DIR}/gke" ]] && [[ $(grep -cF -- '--container-runtime-endpoint' "${KUBELET_DEFAULTS_FILE}") == "1" ]]; then
+# The kubelet wrapper creates this after it finishes with containerd.
+KUBELET_READY_FILE="/tmp/cilium-node-init/kubelet-ready"
+if [[ -f "${GKE_KUBERNETES_BIN_DIR}/kubelet" ]]; then
   echo "GKE *_containerd flavor detected..."
 
   # (GKE *_containerd) Upon node restarts, GKE's containerd images seem to reset
@@ -61,6 +63,8 @@ set -euo pipefail
 
 CNI_CONF_DIR="/etc/cni/net.d"
 CONTAINERD_CONFIG="/etc/containerd/config.toml"
+# Tells node-init that containerd is settled and it may publish the bootstrap file.
+KUBELET_READY_FILE="/tmp/cilium-node-init/kubelet-ready"
 
 # kubelet version string format is "Kubernetes v1.24-gke.900"
 K8S_VERSION=$(/home/kubernetes/bin/the-kubelet --version)
@@ -108,6 +112,10 @@ then
   systemctl enable --now containerd
 fi
 
+# Release node-init now that the containerd fixup above is done, if it ran at all.
+mkdir -p "${KUBELET_READY_FILE%/*}"
+touch "${KUBELET_READY_FILE}"
+
 # Become the real kubelet and, for k8s < 1.24, pass it additional dockershim
 # flags (and place these last so they have precedence).
 if version_gte "${K8S_VERSION#"Kubernetes "}" "v1.24"; then
@@ -116,6 +124,21 @@ else
   exec /home/kubernetes/bin/the-kubelet "${@}" --network-plugin=cni --cni-bin-dir={{ .Values.cni.binPath }}
 fi
 EOF
+    echo "Restarting the kubelet..."
+    rm -f "${KUBELET_READY_FILE}"
+    systemctl restart kubelet
+
+    # Wait out the containerd restart the wrapper performs on its first run.
+    echo "Waiting for the kubelet wrapper to hand over to the real kubelet..."
+    for _ in {1..120}; do
+      if [[ -f "${KUBELET_READY_FILE}" ]] && systemctl is-active --quiet containerd; then
+        break
+      fi
+      sleep 1
+    done
+    if [[ ! -f "${KUBELET_READY_FILE}" ]] || ! systemctl is-active --quiet containerd; then
+      echo "Gave up waiting for the kubelet wrapper, continuing anyway"
+    fi
   else
     echo "Kubelet wrapper already exists, skipping..."
   fi
@@ -135,10 +158,10 @@ else
     echo "Changing kubelet configuration to --network-plugin=cni --cni-bin-dir={{ .Values.cni.binPath }}"
     mkdir -p {{ .Values.cni.binPath }}
     sed -i "s:--network-plugin=kubenet:--network-plugin=cni\ --cni-bin-dir={{ .Values.cni.binPath }}:g" "${KUBELET_DEFAULTS_FILE}"
+    echo "Restarting the kubelet..."
+    systemctl restart kubelet
   fi
 fi
-echo "Restarting the kubelet..."
-systemctl restart kubelet
 {{- end }}
 
 {{- if (and .Values.gke.enabled (or .Values.enableIPv4Masquerade .Values.gke.disableDefaultSnat))}}
@@ -154,47 +177,17 @@ systemctl restart kubelet
 iptables -w -t nat -D POSTROUTING -m comment --comment "ip-masq: ensure nat POSTROUTING directs all non-LOCAL destination traffic to our custom IP-MASQ chain" -m addrtype ! --dst-type LOCAL -j IP-MASQ || true
 {{- end }}
 
+{{- if .Values.nodeinit.waitForCloudInit }}
+echo "Waiting for cloud-init..."
+if command -v cloud-init >/dev/null 2>&1; then
+  cloud-init status --wait
+  echo "cloud-init completed!"
+fi
+{{- end }}
+
 {{- if not (eq .Values.nodeinit.bootstrapFile "") }}
 mkdir -p {{ .Values.nodeinit.bootstrapFile | dir | quote }}
 date > {{ .Values.nodeinit.bootstrapFile | quote }}
-{{- end }}
-
-{{- if .Values.azure.enabled }}
-# AKS: If azure-vnet is installed on the node, and (still) configured in bridge mode,
-# configure it as 'transparent' to be consistent with Cilium's CNI chaining config.
-# If the azure-vnet CNI config is not removed, kubelet will execute CNI CHECK commands
-# against it every 5 seconds and write 'bridge' to its state file, causing inconsistent
-# behaviour when Pods are removed.
-if [ -f /etc/cni/net.d/10-azure.conflist ]; then
-  echo "Ensuring azure-vnet is configured in 'transparent' mode..."
-  sed -i 's/"mode":\s*"bridge"/"mode":"transparent"/g' /etc/cni/net.d/10-azure.conflist
-fi
-
-# The azure0 interface being present means the node was booted with azure-vnet configured
-# in bridge mode. This means there might be ebtables rules and neight entries interfering
-# with pod connectivity if we deploy with Azure IPAM.
-if ip l show dev azure0 >/dev/null 2>&1; then
-
-  # In Azure IPAM mode, also remove the azure-vnet state file, otherwise ebtables rules get
-  # restored by the azure-vnet CNI plugin on every CNI CHECK, which can cause connectivity
-  # issues in Cilium-managed Pods. Since azure-vnet is no longer called on scheduling events,
-  # this file can be removed.
-  rm -f /var/run/azure-vnet.json
-
-  # This breaks connectivity for existing workload Pods when Cilium is scheduled, but we need
-  # to flush these to prevent Cilium-managed Pod IPs conflicting with Pod IPs previously allocated
-  # by azure-vnet. These ebtables DNAT rules contain fixed MACs that are no longer bound on the node,
-  # causing packets for these Pods to be redirected back out to the gateway, where they are dropped.
-  echo 'Flushing ebtables pre/postrouting rules in nat table.. (disconnecting non-Cilium Pods!)'
-  ebtables -t nat -F PREROUTING || true
-  ebtables -t nat -F POSTROUTING || true
-
-  # ip-masq-agent periodically injects PERM neigh entries towards the gateway
-  # for all other k8s nodes in the cluster. These are safe to flush, as ARP can
-  # resolve these nodes as usual. PERM entries will be automatically restored later.
-  echo 'Deleting all permanent neighbour entries on azure0...'
-  ip neigh show dev azure0 nud permanent | cut -d' ' -f1 | xargs -r -n1 ip neigh del dev azure0 to || true
-fi
 {{- end }}
 
 {{- if .Values.nodeinit.revertReconfigureKubelet }}

@@ -25,7 +25,7 @@
 #           --values cilium-upgrade-values.yaml > cilium-manifests.yaml
 #         kubectl apply --server-side --force-conflicts -f cilium-manifests.yaml
 #
-# Current Magnum default Cilium version: v1.15.3
+# Current Magnum default Cilium version: v1.20.5
 # Upstream Helm repo: https://helm.cilium.io/
 #
 # Tested upgrade path (one minor at a time):

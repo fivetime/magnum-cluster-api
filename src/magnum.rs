@@ -27,8 +27,8 @@ pub struct ClusterTemplate {
 #[pyo3(from_item_all)]
 pub struct ClusterLabels {
     /// The tag of the Cilium container image to use for the cluster.
-    #[builder(default="v1.15.3".to_owned())]
-    #[pyo3(default="v1.15.3".to_owned())]
+    #[builder(default="v1.20.5".to_owned())]
+    #[pyo3(default="v1.20.5".to_owned())]
     pub cilium_tag: String,
 
     /// The IP address range to use for the Cilium IPAM pool.
@@ -415,6 +415,7 @@ mod tests {
         "ClusterRole",
         "ClusterRoleBinding",
         "Installation",
+        "Namespace",
         "StorageClass",
     ];
 
@@ -746,6 +747,11 @@ mod tests {
                     "expected namespace field in metadata in document: {:?}",
                     doc
                 ));
+
+            // The chart of Cilium creates this namespace for the secrets that the agents read.
+            if chart_name == "cilium" && ns == &Value::String("cilium-secrets".into()) {
+                continue;
+            }
 
             assert_eq!(
                 ns,

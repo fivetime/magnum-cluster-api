@@ -62,4 +62,19 @@ impl ImageDetails {
             use_digest: Some(cluster.labels.container_infra_prefix.is_none()),
         })
     }
+
+    /// Like `using_cluster`, for a chart that has the digests of its own images. The container
+    /// runtime ignores the tag when there is a digest, so the digest is only right for the tag
+    /// of the chart.
+    pub fn using_cluster_tag<T: ClusterAddonValues>(
+        &self,
+        cluster: &magnum::Cluster,
+        tag: &str,
+    ) -> Result<Self, ClusterAddonValuesError> {
+        let mut image = self.using_cluster::<T>(cluster, tag)?;
+        if tag != self.tag {
+            image.use_digest = Some(false);
+        }
+        Ok(image)
+    }
 }

@@ -45,7 +45,7 @@ Before starting any CNI upgrade, ensure you have the following:
 ## Cilium Upgrade
 
 Cilium is deployed in Magnum clusters via a Helm chart (vendored at version
-**1.15.3**). The recommended upgrade path is to use Helm directly against the
+**1.20.5**, clusters of earlier releases have **1.15.3**). The recommended upgrade path is to use Helm directly against the
 running cluster.
 
 ### Supported upgrade path

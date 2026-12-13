@@ -4,7 +4,7 @@ charts:
     repository:
       url: https://kubernetes.github.io/autoscaler
   - name: cilium
-    version: 1.15.3
+    version: 1.20.5
     repository:
       url: https://helm.cilium.io/
   - name: openstack-cloud-controller-manager

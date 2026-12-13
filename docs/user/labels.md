@@ -154,10 +154,18 @@ is often accomplished by deploying a driver on each node.
    Please note, that in case of selecting version out of the supported range,
    you will need to supply a manifest for it.
 
-   Default value: `v3.31.3`
-   Supported values: `v3.24.2`, `v3.25.2`, `v3.26.5`, `v3.27.4`, `v3.28.2`, `v3.29.0`, `v3.29.2`, `v3.29.3`, `v3.30.0`, `v3.30.1`, `v3.30.2`, `v3.31.3`
+   Default value: `v3.33.1`
+   Supported values: `v3.24.2`, `v3.25.2`, `v3.26.5`, `v3.27.4`, `v3.28.2`, `v3.29.0`, `v3.29.2`, `v3.29.3`, `v3.30.0`, `v3.30.1`, `v3.30.2`, `v3.31.3`, `v3.32.1`, `v3.33.1`
 
 ### Cilium
+
+* `cilium_tag`
+
+   The version of the Cilium container images to use when bootstrapping the
+   cluster.  The manifests are those of the chart of the default version, so
+   only other patch releases of the same minor version are expected to work.
+
+   Default value: `v1.20.5`
 
 * `cilium_hubble_ui_enabled`
 
