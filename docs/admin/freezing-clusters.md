@@ -24,6 +24,10 @@ An error doesn't end the operation.  It is shown in `status_reason`, and the
 driver tries again.  A cluster can be unfrozen while it is being frozen, and the
 other way round.
 
+Nodes that are just being created join the cluster before anything is stopped,
+since they can't do that later.  The freeze waits up to 15 minutes for them.
+Magnum already refuses changes in the meantime.
+
 ## What happens to a frozen cluster
 
 - Cluster API is paused for the cluster, so the health checks don't replace the

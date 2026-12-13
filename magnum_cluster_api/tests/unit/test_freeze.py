@@ -136,7 +136,22 @@ def cluster(mocker, cluster_obj, clock):
         )
         for name in ("kube-abcde-cp", "kube-abcde-worker")
     ]
-    mocker.patch.object(freeze.Freezer, "_objects", return_value=machines)
+    cluster_obj.machines = [
+        objects.Machine(
+            None,
+            {
+                "metadata": {"name": f"machine-{name}", "namespace": "magnum-system"},
+                "spec": {"infrastructureRef": {"name": name}},
+                "status": {"nodeRef": {"name": name}},
+            },
+        )
+        for name in ("kube-abcde-cp", "kube-abcde-worker")
+    ]
+    found = {
+        objects.OpenStackMachine: machines,
+        objects.Machine: cluster_obj.machines,
+    }
+    mocker.patch.object(freeze.Freezer, "_objects", side_effect=found.get)
     return cluster_obj
 
 
@@ -212,6 +227,47 @@ def set_freeze(cluster, status, **kwargs):
         "status_before": STATUS.CREATE_COMPLETE,
         **kwargs,
     }
+
+
+def test_new_nodes_join_first(
+    context, clock, magnum_driver, cluster, capi_cluster, compute, autoscaler
+):
+    cluster.machines[0].obj["status"] = {}
+    set_freeze(cluster, "FREEZING")
+    magnum_driver.update_cluster_status(context, cluster)
+    assert cluster.status == STATUS.UPDATE_IN_PROGRESS
+    assert cluster.status_reason == (
+        "Waiting for new nodes to join first: kube-abcde-cp"
+    )
+    assert compute.actions == []
+    capi_cluster.patch.assert_not_called()
+
+    # This one never joins.
+    clock.advance_time_seconds(freeze.JOIN_SECONDS)
+    magnum_driver.update_cluster_status(context, cluster)
+    assert capi_cluster.obj["spec"]["paused"] is True
+    assert ("stop", "id-kube-abcde-cp") in compute.actions
+
+
+def test_machine_without_server_is_not_waited_for(
+    context, magnum_driver, cluster, capi_cluster, compute, autoscaler
+):
+    cluster.machines[0].obj["status"] = {}
+    cluster.machines[0].obj["spec"]["infrastructureRef"]["name"] = "kube-abcde-none"
+    set_freeze(cluster, "FREEZING")
+    magnum_driver.update_cluster_status(context, cluster)
+    assert capi_cluster.obj["spec"]["paused"] is True
+
+
+def test_status_reason_right_after_the_freeze(
+    mocker, context, magnum_driver, cluster, capi_cluster, autoscaler
+):
+    mocker.patch(
+        "magnum_cluster_api.clients.get_openstack_api"
+    ).return_value.compute.return_value = FakeCompute()
+    set_freeze(cluster, "FROZEN")
+    magnum_driver.update_cluster_status(context, cluster)
+    assert cluster.status_reason is None
 
 
 def test_frozen_cluster_is_kept_frozen(

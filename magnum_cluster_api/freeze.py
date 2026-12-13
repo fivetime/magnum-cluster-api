@@ -69,6 +69,11 @@ HALTED_POWER_STATES = (0, 4)
 # within this time.
 SETTLE_SECONDS = 30
 
+# How long a freeze waits for new nodes to join the cluster. That happens once,
+# in their first boot, so one that is stopped before will never join. The health
+# checks replace such a node, but not the first one of a new control plane.
+JOIN_SECONDS = 900
+
 # How long one call goes on sending requests for servers. The lock of the
 # cluster expires after a minute.
 MAX_SECONDS = 30
@@ -173,11 +178,37 @@ class Freezer:
             )
         return control_plane.current_replicas
 
+    def get_joining_servers(self, servers: list) -> list[str]:
+        """The servers that run, but are not nodes of the cluster yet."""
+        names = {
+            machine.obj["spec"]["infrastructureRef"]["name"]
+            for machine in self._objects(objects.Machine)
+            if not machine.obj.get("status", {}).get("nodeRef")
+        }
+        return [
+            server.name
+            for server in servers
+            if server.name in names and server.status in ("BUILD", "ACTIVE")
+        ]
+
     def freeze(self, capi_cluster: objects.Cluster) -> str | None:
         """Stop the cluster, and return what there is to wait for."""
+        freezing = self.cluster.freeze["status"] == FREEZING
+        servers = self.get_servers()
+
+        # NOTE: Cluster API doesn't notice new nodes any more once it is paused.
+        if (
+            freezing
+            and not capi_cluster.obj["spec"].get("paused")
+            and self.age < JOIN_SECONDS
+        ):
+            joining = self.get_joining_servers(servers)
+            if joining:
+                return f"Waiting for new nodes to join first: {_summary(joining)}"
+
         self.set_paused(capi_cluster, True)
 
-        if self.cluster.freeze["status"] == FREEZING:
+        if freezing:
             resources.ClusterAutoscalerHelmRelease(self.k8s_api, self.cluster).delete()
 
         pods = 0
@@ -185,7 +216,7 @@ class Freezer:
             pods = self.scale_hosted_control_plane(0)
 
         running = []
-        for server in self.get_servers():
+        for server in servers:
             # NOTE: The lock comes first. It doesn't apply to administrators.
             if not server.is_locked:
                 self._try("lock", server)
@@ -200,7 +231,7 @@ class Freezer:
             return f"Waiting for {pods} control plane pods to stop"
         if self._postponed:
             return "Waiting for servers to be locked"
-        if self.age < SETTLE_SECONDS:
+        if freezing and self.age < SETTLE_SECONDS:
             return "Waiting for servers that are being created"
         return None
 
