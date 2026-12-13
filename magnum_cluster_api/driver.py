@@ -549,11 +549,13 @@ class BaseDriver(driver.Driver):
         if cluster.freeze and cluster.freeze["status"] != freeze.UNFREEZING:
             self._set_freeze(cluster, status=freeze.UNFREEZING)
 
-    def _update_frozen_cluster(self, cluster: magnum_objects.Cluster):
+    def _update_frozen_cluster(self, cluster: magnum_objects.Cluster) -> str | None:
         """
         Take the next step of a freeze or unfreeze, or keep the cluster frozen.
 
         An error is shown in the status reason, and the step is tried again.
+
+        Returns `freeze` or `unfreeze` if this step was the last one.
         """
         # NOTE: An operation that was still running when the cluster was frozen
         #       may have failed since.
@@ -570,6 +572,7 @@ class BaseDriver(driver.Driver):
             LOG.exception("Failed to freeze or unfreeze cluster %s", cluster.uuid)
             waiting = str(e)
 
+        completed = None
         status = cluster.freeze["status"]
         if status == freeze.FROZEN:
             if waiting:
@@ -587,6 +590,7 @@ class BaseDriver(driver.Driver):
             }
             cluster.status = fields.ClusterStatus.UPDATE_COMPLETE
             cluster.status_reason = None
+            completed = "freeze"
         else:
             before = cluster.freeze.get("status_before", "")
             if before.endswith("_FAILED"):
@@ -597,7 +601,10 @@ class BaseDriver(driver.Driver):
                 cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
                 cluster.status_reason = None
             cluster.freeze = None
+            completed = "unfreeze"
         cluster.save()
+
+        return completed
 
     def _take_freeze_step(self, cluster: magnum_objects.Cluster) -> str | None:
         capi_cluster = None

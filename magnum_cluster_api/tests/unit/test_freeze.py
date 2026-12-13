@@ -188,7 +188,9 @@ def test_freeze_and_unfreeze(
     magnum_driver.update_cluster_status(context, cluster)
     assert cluster.status_reason == "Waiting for servers that are being created"
     clock.advance_time_seconds(freeze.SETTLE_SECONDS)
-    magnum_driver.update_cluster_status(context, cluster)
+    # Only one of the calls says that it is done.
+    results = [magnum_driver.update_cluster_status(context, cluster) for _ in "ab"]
+    assert results == ["freeze", None]
     assert cluster.freeze["status"] == "FROZEN"
     assert cluster.status == STATUS.UPDATE_COMPLETE
     assert cluster.status_reason is None
@@ -211,7 +213,7 @@ def test_freeze_and_unfreeze(
     assert capi_cluster.obj["spec"]["paused"] is True
 
     nodes.return_value = None
-    magnum_driver.update_cluster_status(context, cluster)
+    assert magnum_driver.update_cluster_status(context, cluster) == "unfreeze"
     assert capi_cluster.obj["spec"]["paused"] is False
     assert cluster.freeze is None
     assert cluster.status == STATUS.UPDATE_IN_PROGRESS
