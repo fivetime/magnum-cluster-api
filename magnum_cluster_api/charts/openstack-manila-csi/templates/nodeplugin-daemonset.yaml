@@ -61,7 +61,11 @@ spec:
             --drivername=$(DRIVER_NAME)
             --share-protocol-selector=$(MANILA_SHARE_PROTO)
             --fwdendpoint=$(FWD_CSI_ENDPOINT)
-            --cluster-id="{{ $.Values.csimanila.clusterID }}"'
+            --cluster-id="{{ $.Values.csimanila.clusterID }}"
+            {{- if and $.Values.csimanila.clientCertificates.enabled (eq .protocolSelector "NFS") }}
+            --client-cert-dir=/var/lib/kubelet/plugins/{{ printf "%s.%s" .protocolSelector $.Values.driverName | lower }}/tls
+            --client-cert-secrets-dir=/etc/manila-csi/secrets
+            {{- end }}'
           ]
           env:
             - name: DRIVER_NAME
@@ -86,6 +90,11 @@ spec:
               mountPath: /runtimeconfig
               readOnly: true
             {{- end }}
+            {{- if and $.Values.csimanila.clientCertificates.enabled (eq .protocolSelector "NFS") }}
+            - name: client-cert-secrets
+              mountPath: /etc/manila-csi/secrets
+              readOnly: true
+            {{- end }}
           resources:
 {{ toYaml $.Values.nodeplugin.nodeplugin.resources | indent 12 }}
         {{- end }}
@@ -108,6 +117,14 @@ spec:
           configMap:
             name: manila-csi-runtimeconf-cm
         {{- end }}
+        {{- end }}
+        {{- if .Values.csimanila.clientCertificates.enabled }}
+        - name: client-cert-secrets
+          secret:
+            secretName: {{ .Values.csimanila.clientCertificates.secretName }}
+            # the plugin has to run for other shares even without the secret
+            optional: true
+            defaultMode: 0400
         {{- end }}
     {{- if .Values.nodeplugin.affinity }}
       affinity: {{ toYaml .Values.nodeplugin.affinity | nindent 8 }}

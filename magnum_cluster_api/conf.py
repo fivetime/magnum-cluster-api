@@ -31,6 +31,10 @@ manila_client_group = cfg.OptGroup(
     name="manila_client", title="Options for the Manila client"
 )
 
+manila_csi_group = cfg.OptGroup(
+    name="manila_csi", title="Options for the Manila CSI driver of the clusters"
+)
+
 proxy_group = cfg.OptGroup(name="proxy", title="Options for Cluster API proxy")
 
 
@@ -164,6 +168,39 @@ manila_client_opts = [
 ]
 
 
+manila_csi_opts = [
+    cfg.ListOpt(
+        "client_certificate_share_types",
+        default=[],
+        help=_(
+            "NFS share types whose back end admits clients by TLS client "
+            "certificate. If set, clusters get a storage class for these share "
+            "types only, named share-<type>-cert, and every node gets a "
+            "certificate for the project of the cluster from Manila. Requires "
+            "Manila API 2.100 and nodes with Linux 6.5 or later."
+        ),
+    ),
+    cfg.StrOpt(
+        "client_certificate_image_repository",
+        default="ghcr.io/fivetime",
+        help=_(
+            "Repository of the manila-csi-plugin and nfs-tlshd images that "
+            "support client certificates. Used if client_certificate_share_types "
+            "is set."
+        ),
+    ),
+    cfg.StrOpt(
+        "client_certificate_image_tag",
+        default="v1.37.0-fivetime.3",
+        help=_(
+            "Tag of the manila-csi-plugin and nfs-tlshd images that support "
+            "client certificates. Used instead of the label "
+            "manila_csi_plugin_tag if client_certificate_share_types is set."
+        ),
+    ),
+]
+
+
 proxy_opts = [
     cfg.StrOpt(
         "haproxy_pid_path",
@@ -193,6 +230,7 @@ ALL_GROUPS = [
     freeze_group,
     kamaji_group,
     manila_client_group,
+    manila_csi_group,
     proxy_group,
 ]
 
@@ -204,6 +242,7 @@ ALL_OPTS = [
     (kamaji_group, kamaji_opts),
     (manila_client_group, manila_client_opts),
     (manila_client_group, common_security_opts),
+    (manila_csi_group, manila_csi_opts),
     (proxy_group, proxy_opts),
 ]
 

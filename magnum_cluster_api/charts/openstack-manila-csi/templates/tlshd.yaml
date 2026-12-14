@@ -1,0 +1,99 @@
+{{- if .Values.csimanila.clientCertificates.enabled }}
+{{- $tlshd := .Values.csimanila.clientCertificates.tlshd }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "openstack-manila-csi.nodeplugin.fullname" . }}-tlshd
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openstack-manila-csi.common.metaLabels" . | nindent 4 }}
+data:
+  tlshd.conf: |
+    [debug]
+    loglevel=0
+    tls=0
+    nl=0
+
+    [authenticate.client]
+    x509.truststore=/etc/nfs-tls/ca.pem
+    x509.certificate=/etc/nfs-tls/cert.pem
+    x509.private_key=/etc/nfs-tls/key.pem
+---
+kind: DaemonSet
+apiVersion: apps/v1
+metadata:
+  name: {{ include "openstack-manila-csi.nodeplugin.fullname" . }}-tlshd
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openstack-manila-csi.common.metaLabels" . | nindent 4 }}
+    component: tlshd
+spec:
+  selector:
+    matchLabels:
+      {{- include "openstack-manila-csi.common.matchLabels" . | nindent 6 }}
+      component: tlshd
+  # I/O on a mounted share fails if its connection is lost while no tlshd runs,
+  # so the old one has to stay until the new one is up.
+  minReadySeconds: 5
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        {{- include "openstack-manila-csi.common.matchLabels" . | nindent 8 }}
+        {{- include "openstack-manila-csi.common.metaLabels" . | nindent 8 }}
+        component: tlshd
+      annotations:
+        checksum/config: {{ $tlshd | toJson | sha256sum }}
+    spec:
+      # The kernel sends a handshake to the network namespace of the mount.
+      hostNetwork: true
+      automountServiceAccountToken: false
+      containers:
+        - name: tlshd
+          image: "{{ $tlshd.image.repository }}:{{ $tlshd.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ $tlshd.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN"]
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/nfs-tls
+              readOnly: true
+            - name: config
+              mountPath: /etc/tlshd.conf
+              subPath: tlshd.conf
+              readOnly: true
+          resources:
+            {{- toYaml $tlshd.resources | nindent 12 }}
+      volumes:
+        - name: tls
+          hostPath:
+            path: /var/lib/kubelet/plugins/{{ printf "nfs.%s" .Values.driverName | lower }}/tls
+            type: DirectoryOrCreate
+        - name: config
+          configMap:
+            name: {{ include "openstack-manila-csi.nodeplugin.fullname" . }}-tlshd
+    {{- with .Values.nodeplugin.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+    {{- end }}
+    {{- with .Values.nodeplugin.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+    {{- end }}
+    {{- with .Values.nodeplugin.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+    {{- end }}
+    {{- with .Values.nodeplugin.priorityClassName }}
+      priorityClassName: {{ . }}
+    {{- end }}
+    {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+{{- end }}

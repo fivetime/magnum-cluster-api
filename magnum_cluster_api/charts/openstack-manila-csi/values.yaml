@@ -42,6 +42,22 @@ csimanila:
   # Enable PVC annotations support to create PVCs with extra parameters
   pvcAnnotations: false
 
+  # Mount NFS shares that admit clients by TLS client certificate (storage class
+  # parameter `nfs-accessType: cert`). Needs Manila API 2.100 and Linux 6.5 on
+  # the nodes. Every node gets its own key and a certificate signed by Manila.
+  clientCertificates:
+    enabled: false
+    # Secret in the namespace of the release with the same keys as the node
+    # publish secret. The node plugin renews the certificate with it.
+    secretName: csi-manila-secrets
+    # TLS handshake daemon for the NFS client of the kernel
+    tlshd:
+      image:
+        repository: ghcr.io/fivetime/nfs-tlshd
+        pullPolicy: IfNotPresent
+        tag: v1.37.0-fivetime.3
+      resources: {}
+
   # Image spec
   image:
     repository: registry.k8s.io/provider-os/manila-csi-plugin

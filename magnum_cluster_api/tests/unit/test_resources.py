@@ -315,6 +315,89 @@ class TestCloudProviderClusterResourcesSecretVolumeBindingMode:
         assert sc["volumeBindingMode"] == "Immediate"
 
 
+class TestCloudProviderClusterResourcesSecretManila:
+    @pytest.fixture(autouse=True)
+    def setup(self, context, mocker):
+        self.context = context
+
+        share_types = []
+        for name in ("plain", "tls_type"):
+            share_type = mock.MagicMock(extra_specs={})
+            share_type.name = name
+            share_types.append(share_type)
+
+        osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+        osc.return_value.manila.return_value.share_types.list.return_value = share_types
+
+        mocker.patch(
+            "magnum_cluster_api.integrations.cinder.is_enabled", return_value=False
+        )
+        mocker.patch(
+            "magnum_cluster_api.integrations.manila.is_enabled", return_value=True
+        )
+        driver = "magnum_cluster_api.magnum_cluster_api.Driver"
+        mocker.patch(
+            f"{driver}.get_cloud_provider_cluster_resource_secret_data",
+            return_value={},
+        )
+        self.addon = mocker.patch(
+            f"{driver}.get_manila_csi_cluster_resource_secret_data", return_value={}
+        )
+        for function in (
+            "generate_cloud_controller_manager_config",
+            "generate_manila_csi_cloud_config",
+        ):
+            mocker.patch(f"magnum_cluster_api.utils.{function}", return_value="")
+        mocker.patch("magnum.common.utils.get_openstack_ca", return_value="")
+
+    def _get_storage_classes(self):
+        cluster = mock.MagicMock(labels={})
+        data = resources.CloudProviderClusterResourcesSecret(
+            self.context, mock.MagicMock(), mock.MagicMock(), cluster
+        ).get_object()["stringData"]
+        classes = [
+            yaml.safe_load(v) for k, v in data.items() if k.startswith("storageclass-")
+        ]
+        return {c["metadata"]["name"]: c for c in classes}
+
+    def test_without_client_certificates(self):
+        classes = self._get_storage_classes()
+
+        assert sorted(classes) == ["share-plain", "share-tls-type"]
+        for storage_class in classes.values():
+            assert "nfs-accessType" not in storage_class["parameters"]
+            assert "mountOptions" not in storage_class
+        self.addon.assert_called_once_with(
+            mock.ANY,
+            client_certificate_image_repository=None,
+            client_certificate_image_tag=None,
+        )
+
+    def test_with_client_certificates(self):
+        resources.CONF.set_override(
+            "client_certificate_share_types", ["tls_type"], group="manila_csi"
+        )
+        try:
+            classes = self._get_storage_classes()
+        finally:
+            resources.CONF.clear_override(
+                "client_certificate_share_types", group="manila_csi"
+            )
+
+        assert list(classes) == ["share-tls-type-cert"]
+        storage_class = classes["share-tls-type-cert"]
+        assert storage_class["parameters"]["type"] == "tls_type"
+        assert storage_class["parameters"]["nfs-accessType"] == "cert"
+        assert storage_class["mountOptions"] == ["nfsvers=4.2", "hard"]
+        self.addon.assert_called_once_with(
+            mock.ANY,
+            client_certificate_image_repository="ghcr.io/fivetime",
+            client_certificate_image_tag=(
+                resources.CONF.manila_csi.client_certificate_image_tag
+            ),
+        )
+
+
 class TestNodeImageRuntimeHandlers:
     """Which RuntimeClasses a cluster gets, from the image it is built on."""
 

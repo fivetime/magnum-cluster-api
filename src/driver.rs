@@ -339,15 +339,27 @@ impl Driver {
     // TODO(mnaser): We should move this out of the Python-facing implementation once we have
     //               migrated all the code to Rust.
     #[classmethod]
-    #[pyo3(signature = (cluster))]
+    #[pyo3(signature = (
+        cluster,
+        client_certificate_image_repository=None,
+        client_certificate_image_tag=None
+    ))]
     fn get_manila_csi_cluster_resource_secret_data(
         _cls: &Bound<'_, PyType>,
         cluster: Py<PyAny>,
+        client_certificate_image_repository: Option<String>,
+        client_certificate_image_tag: Option<String>,
         py: Python<'_>,
     ) -> PyResult<Option<BTreeMap<String, String>>> {
         let cluster: magnum::Cluster = cluster.extract(py)?;
 
-        let addon = addons::manila_csi::Addon::new(cluster.clone());
+        let mut addon = addons::manila_csi::Addon::new(cluster.clone());
+        if let (Some(repository), Some(tag)) = (
+            client_certificate_image_repository,
+            client_certificate_image_tag,
+        ) {
+            addon = addon.with_client_certificates(repository, tag);
+        }
         Ok(cluster.cluster_addon_secret(&addon)?.string_data)
     }
 

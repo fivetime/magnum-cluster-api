@@ -1,5 +1,7 @@
 use crate::{
-    addons::{csi::CSIComponent, ClusterAddon, ClusterAddonValues, ClusterAddonValuesError},
+    addons::{
+        csi::CSIComponent, ClusterAddon, ClusterAddonValues, ClusterAddonValuesError, ImageDetails,
+    },
     magnum::{self, ClusterError},
 };
 use docker_image::DockerImage;
@@ -11,9 +13,33 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub struct CSIValues {
-    csimanila: CSIComponent,
+    #[serde(rename = "shareProtocols")]
+    share_protocols: Vec<ShareProtocol>,
+    csimanila: CSIManila,
     nodeplugin: CSINodePlugin,
     controllerplugin: CSIControllerPlugin,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareProtocol {
+    protocol_selector: String,
+    fs_group_policy: String,
+    fwd_node_plugin_endpoint: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+pub struct CSIManila {
+    image: ImageDetails,
+
+    #[serde(rename = "clientCertificates")]
+    client_certificates: ClientCertificates,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+pub struct ClientCertificates {
+    enabled: bool,
+    tlshd: CSIComponent,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -60,11 +86,13 @@ impl TryFrom<magnum::Cluster> for CSIValues {
         let values = Self::defaults()?;
 
         Ok(Self {
-            csimanila: CSIComponent {
+            share_protocols: values.share_protocols,
+            csimanila: CSIManila {
                 image: values
                     .csimanila
                     .image
                     .using_cluster::<Self>(&cluster, &cluster.labels.manila_csi_plugin_tag)?,
+                client_certificates: values.csimanila.client_certificates,
             },
             nodeplugin: CSINodePlugin {
                 registrar: CSIComponent {
@@ -117,15 +145,70 @@ impl TryFrom<magnum::Cluster> for CSIValues {
     }
 }
 
-pub struct Addon {
-    cluster: magnum::Cluster,
+impl CSIValues {
+    /// Mount NFS shares with a TLS client certificate, which takes other images.
+    fn with_client_certificates(
+        mut self,
+        cluster: &magnum::Cluster,
+        images: &ClientCertificateImages,
+    ) -> Result<Self, ClusterAddonValuesError> {
+        let image = |name: &str| {
+            ImageDetails {
+                repository: format!("{}/{}", images.repository.trim_end_matches('/'), name),
+                ..Default::default()
+            }
+            .using_cluster::<Self>(cluster, &images.tag)
+        };
+
+        self.csimanila.image = image("manila-csi-plugin")?;
+        self.csimanila.client_certificates = ClientCertificates {
+            enabled: true,
+            tlshd: CSIComponent {
+                image: image("nfs-tlshd")?,
+            },
+        };
+        // The root of a share belongs to root, so without this only pods that
+        // run as root could write.
+        for protocol in &mut self.share_protocols {
+            protocol.fs_group_policy = "File".to_owned();
+        }
+
+        Ok(self)
+    }
 }
 
-impl Addon {}
+struct ClientCertificateImages {
+    repository: String,
+    tag: String,
+}
+
+pub struct Addon {
+    cluster: magnum::Cluster,
+    client_certificate_images: Option<ClientCertificateImages>,
+}
+
+impl Addon {
+    pub fn with_client_certificates(mut self, repository: String, tag: String) -> Self {
+        self.client_certificate_images = Some(ClientCertificateImages { repository, tag });
+        self
+    }
+
+    fn values(&self) -> Result<CSIValues, ClusterAddonValuesError> {
+        let values = CSIValues::try_from(self.cluster.clone())?;
+
+        match &self.client_certificate_images {
+            Some(images) => values.with_client_certificates(&self.cluster, images),
+            None => Ok(values),
+        }
+    }
+}
 
 impl ClusterAddon for Addon {
     fn new(cluster: magnum::Cluster) -> Self {
-        Self { cluster }
+        Self {
+            cluster,
+            client_certificate_images: None,
+        }
     }
 
     fn enabled(&self) -> bool {
@@ -137,7 +220,7 @@ impl ClusterAddon for Addon {
     }
 
     fn manifests(&self) -> Result<BTreeMap<String, String>, helm::HelmTemplateError> {
-        let values = &CSIValues::try_from(self.cluster.clone()).expect("failed to create values");
+        let values = &self.values().expect("failed to create values");
 
         Ok(btreemap! {
             "manila-csi.yaml".to_owned() => helm::template_using_include_dir(
@@ -153,7 +236,6 @@ impl ClusterAddon for Addon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::addons::ImageDetails;
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -321,6 +403,51 @@ mod tests {
         };
 
         let addon = Addon::new(cluster.clone());
-        addon.manifests().expect("failed to get manifests");
+        let manifests = addon.manifests().expect("failed to get manifests");
+
+        assert!(!manifests["manila-csi.yaml"].contains("tlshd"));
+        assert!(!manifests["manila-csi.yaml"].contains("--client-cert-dir"));
+        assert!(manifests["manila-csi.yaml"].contains("fsGroupPolicy: None"));
+    }
+
+    #[test]
+    fn test_get_manifests_with_client_certificates() {
+        for (prefix, registry) in [
+            (None, "ghcr.io/example"),
+            (
+                Some("registry.example.com".to_string()),
+                "registry.example.com",
+            ),
+        ] {
+            let cluster = magnum::Cluster {
+                uuid: "sample-uuid".to_string(),
+                labels: magnum::ClusterLabels::builder()
+                    .container_infra_prefix(prefix)
+                    .build(),
+                stack_id: "kube-abcde".to_string().into(),
+                cluster_template: magnum::ClusterTemplate {
+                    network_driver: "cilium".to_string(),
+                },
+                ..Default::default()
+            };
+
+            let addon = Addon::new(cluster)
+                .with_client_certificates("ghcr.io/example/".to_string(), "v1".to_string());
+            let manifests = addon.manifests().expect("failed to get manifests");
+            let manifest = &manifests["manila-csi.yaml"];
+
+            assert_eq!(
+                manifest
+                    .matches(&format!("image: \"{registry}/manila-csi-plugin:v1\""))
+                    .count(),
+                2
+            );
+            assert!(manifest.contains(&format!("image: \"{registry}/nfs-tlshd:v1\"")));
+            assert!(manifest.contains("--client-cert-dir=/var/lib/kubelet/plugins/"));
+            assert!(manifest.contains("secretName: csi-manila-secrets"));
+            assert!(manifest.contains("maxSurge: 1"));
+            assert!(manifest.contains("fsGroupPolicy: File"));
+            assert!(!manifest.contains("fsGroupPolicy: None"));
+        }
     }
 }

@@ -425,10 +425,21 @@ class CloudProviderClusterResourcesSecret(ClusterBase):
         if manila.is_enabled(self.cluster):
             share_types = osc.manila().share_types.list()
             share_network_id = self.cluster.labels.get("manila_csi_share_network_id")
+            cert_share_types = CONF.manila_csi.client_certificate_share_types
             data = {
                 **data,
                 **magnum_cluster_api.Driver.get_manila_csi_cluster_resource_secret_data(
-                    self.cluster
+                    self.cluster,
+                    client_certificate_image_repository=(
+                        CONF.manila_csi.client_certificate_image_repository
+                        if cert_share_types
+                        else None
+                    ),
+                    client_certificate_image_tag=(
+                        CONF.manila_csi.client_certificate_image_tag
+                        if cert_share_types
+                        else None
+                    ),
                 ),
                 **{
                     "manila-csi-secret.yaml": yaml.dump(
@@ -474,26 +485,46 @@ class CloudProviderClusterResourcesSecret(ClusterBase):
             usable_share_types = [
                 st
                 for st in share_types
-                if share_network_id or not _needs_share_network(st)
+                if (share_network_id or not _needs_share_network(st))
+                and (not cert_share_types or st.name in cert_share_types)
             ]
+
+            # The parameters of a StorageClass are immutable, so the one for
+            # certificates has another name than the one that existing clusters
+            # may already have for the same share type.
+            storage_class_suffix = "-cert" if cert_share_types else ""
 
             data = {
                 **data,
                 **{
-                    f"storageclass-share-{st.name}.yaml": yaml.dump(
+                    f"storageclass-share-{st.name}{storage_class_suffix}.yaml": yaml.dump(
                         {
                             "apiVersion": objects.StorageClass.version,
                             "allowVolumeExpansion": True,
                             "kind": objects.StorageClass.kind,
                             "metadata": {
-                                "name": "share-%s" % utils.convert_to_rfc1123(st.name),
+                                "name": "share-%s%s"
+                                % (
+                                    utils.convert_to_rfc1123(st.name),
+                                    storage_class_suffix,
+                                ),
                             },
+                            **(
+                                {"mountOptions": ["nfsvers=4.2", "hard"]}
+                                if cert_share_types
+                                else {}
+                            ),
                             "provisioner": "nfs.manila.csi.openstack.org",
                             "parameters": {
                                 "type": st.name,
                                 **(
                                     {"shareNetworkID": share_network_id}
                                     if share_network_id
+                                    else {}
+                                ),
+                                **(
+                                    {"nfs-accessType": "cert"}
+                                    if cert_share_types
                                     else {}
                                 ),
                                 "csi.storage.k8s.io/provisioner-secret-name": "csi-manila-secrets",
