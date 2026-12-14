@@ -20,6 +20,7 @@ import pykube
 import pytest
 import responses
 from heatclient import exc  # type: ignore
+from magnum import objects as magnum_objects  # type: ignore
 from magnum.objects import fields  # type: ignore
 from magnum.tests.unit.objects import utils  # type: ignore
 from openstack.compute.v2 import flavor as sdk_flavor  # type: ignore
@@ -28,6 +29,7 @@ from oslo_utils import uuidutils  # type: ignore
 from responses import matchers
 
 from magnum_cluster_api import driver, exceptions, monitor, objects, resources
+from magnum_cluster_api import utils as mcapi_utils
 
 
 def test_base_driver_does_not_need_trust():
@@ -822,6 +824,165 @@ def test_upgrade_cluster_validates_before_mutating_nodegroups(mocker):
 
     ng.save.assert_not_called()
     drv.rust_driver.upgrade_cluster.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "current,target,allowed",
+    [
+        ("v1.36.7", "v1.36.8", True),
+        ("v1.36.8", "v1.36.8", True),
+        ("v1.36.8", "v1.37.0", True),
+        ("v1.36.8", "v1.36.7", False),
+        ("v1.37.0", "v1.36.8", False),
+        ("v1.36.8", "v1.38.0", False),
+        ("v1.36.8", "v2.0.0", False),
+        ("v1.36.8+vendor.2", "v1.36.8+vendor.1", True),
+        # Nothing to compare with
+        (None, "v1.36.8", True),
+        ("master", "v1.36.8", True),
+    ],
+)
+def test_validate_upgrade_path(mocker, current, target, allowed):
+    cluster = mocker.Mock(coe_version=current, labels={})
+    if allowed:
+        mcapi_utils.validate_upgrade_path(cluster, target)
+        return
+    with pytest.raises(exceptions.UnsupportedUpgradePath) as e:
+        mcapi_utils.validate_upgrade_path(cluster, target)
+    assert e.value.code == 400
+
+
+def test_validate_upgrade_path_prefers_the_version_in_use(mocker):
+    # Upgraded to 1.36.8 by a release that did not save the label
+    cluster = mocker.Mock(coe_version="v1.36.8", labels={"kube_tag": "v1.35.1"})
+    mcapi_utils.validate_upgrade_path(cluster, "v1.37.4")
+
+    cluster.coe_version = None
+    with pytest.raises(exceptions.UnsupportedUpgradePath):
+        mcapi_utils.validate_upgrade_path(cluster, "v1.37.4")
+
+
+@pytest.fixture
+def cluster_to_upgrade(context, mocker, ubuntu_driver):
+    """A cluster on v1.36.7 made of real objects, and what was saved of them."""
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    ubuntu_driver.k8s_api = mocker.Mock()
+    ubuntu_driver.rust_driver = mocker.Mock()
+    ubuntu_driver._kube_client = mocker.Mock()
+    mocker.patch("magnum_cluster_api.resources.apply_cluster_from_magnum_cluster")
+    mocker.patch("magnum_cluster_api.resources.Cluster")
+
+    labels = {"kube_tag": "v1.36.7", "other": "kept"}
+    cluster = magnum_objects.Cluster(
+        context,
+        uuid=uuidutils.generate_uuid(),
+        cluster_template_id="old-template",
+        coe_version="v1.36.7",
+        labels=dict(labels),
+        stack_id="kube-abcde",
+    )
+    node_groups = [
+        magnum_objects.NodeGroup(
+            context,
+            name=name,
+            image_id="old-image",
+            labels=dict(labels),
+            status=fields.ClusterStatus.CREATE_COMPLETE,
+        )
+        for name in ("default-master", "default-worker", "other")
+    ]
+    saved = {}
+
+    def save(self, context=None):
+        saved.setdefault(self.name, {}).update(self.obj_get_changes())
+        self.obj_reset_changes()
+
+    mocker.patch.object(magnum_objects.NodeGroup, "save", autospec=True).side_effect = (
+        save
+    )
+    mocker.patch.object(
+        magnum_objects.Cluster,
+        "nodegroups",
+        new_callable=mock.PropertyMock,
+        return_value=node_groups,
+    )
+    for obj in [cluster, *node_groups]:
+        obj.obj_reset_changes()
+    return cluster, node_groups, saved
+
+
+def test_upgrade_cluster_saves_version(
+    context, mocker, ubuntu_driver, cluster_to_upgrade
+):
+    cluster, node_groups, saved = cluster_to_upgrade
+    template = mocker.Mock(
+        uuid="new-template",
+        image_id="new-image",
+        network_driver="calico",
+        labels={"kube_tag": "v1.37.4", "other": "ignored"},
+    )
+
+    ubuntu_driver.upgrade_cluster(context, cluster, template, 1, node_groups[1])
+
+    labels = {"kube_tag": "v1.37.4", "other": "kept"}
+    # Magnum saves the cluster afterwards
+    assert cluster.obj_get_changes() == {
+        "cluster_template_id": "new-template",
+        "labels": labels,
+    }
+    assert len(saved) == 3
+    for changes in saved.values():
+        assert changes == {
+            "image_id": "new-image",
+            "labels": labels,
+            "status": fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        }
+    ubuntu_driver.kube_client.update_cluster.assert_called_once()
+
+
+@pytest.mark.parametrize("step", ["rust", "update"])
+def test_upgrade_cluster_failure_restores_records(
+    context, mocker, ubuntu_driver, cluster_to_upgrade, step
+):
+    cluster, node_groups, saved = cluster_to_upgrade
+    template = mocker.Mock(
+        uuid="new-template",
+        image_id="new-image",
+        network_driver="calico",
+        labels={"kube_tag": "v1.37.4"},
+    )
+    failing = {
+        "rust": ubuntu_driver.rust_driver.upgrade_cluster,
+        "update": ubuntu_driver.kube_client.update_cluster,
+    }[step]
+    failing.side_effect = RuntimeError("the API server does not answer")
+
+    with pytest.raises(RuntimeError, match="does not answer"):
+        ubuntu_driver.upgrade_cluster(context, cluster, template, 1, node_groups[1])
+
+    labels = {"kube_tag": "v1.36.7", "other": "kept"}
+    assert cluster.cluster_template_id == "old-template"
+    assert cluster.labels == labels
+    assert len(saved) == 3
+    for changes in saved.values():
+        assert changes == {
+            "image_id": "old-image",
+            "labels": labels,
+            "status": fields.ClusterStatus.CREATE_COMPLETE,
+        }
+
+
+def test_upgrade_cluster_refuses_version_before_changes(
+    context, mocker, ubuntu_driver, cluster_to_upgrade
+):
+    cluster, node_groups, saved = cluster_to_upgrade
+    template = mocker.Mock(network_driver="calico", labels={"kube_tag": "v1.38.0"})
+
+    with pytest.raises(exceptions.UnsupportedUpgradePath):
+        ubuntu_driver.upgrade_cluster(context, cluster, template, 1, node_groups[1])
+
+    assert cluster.obj_get_changes() == {}
+    assert saved == {}
 
 
 def test_driver_lazy_client_initialization_and_new(mocker):

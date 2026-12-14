@@ -719,6 +719,31 @@ def validate_kube_tag(labels: dict | None, required: bool = True) -> str | None:
     return kube_tag
 
 
+def validate_upgrade_path(cluster: magnum_objects.Cluster, kube_tag: str) -> None:
+    """
+    Refuse the versions that the webhook of Cluster API would refuse.
+
+    The webhook only answers once the upgrade is on its way.  Like the webhook, this
+    looks at neither the pre-release nor the build of a version.
+    """
+    target = semver.VersionInfo.parse(kube_tag[1:])
+    # NOTE: The label was not updated by the upgrades of older releases.
+    for current in (cluster.coe_version, (cluster.labels or {}).get("kube_tag")):
+        try:
+            version = semver.VersionInfo.parse(current.lstrip("v"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if (
+            target.to_tuple()[:3] < version.to_tuple()[:3]
+            or target.major != version.major
+            or target.minor > version.minor + 1
+        ):
+            raise mcapi_exceptions.UnsupportedUpgradePath(
+                current=current, target=kube_tag
+            )
+        return
+
+
 def validate_control_plane_provider(labels: dict | None, new: bool = True) -> None:
     """
     Validate the labels of a cluster or template that select the control plane.

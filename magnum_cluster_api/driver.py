@@ -22,6 +22,7 @@ from magnum.conductor import scale_manager  # type: ignore
 from magnum.drivers.common import driver  # type: ignore
 from magnum.objects import fields  # type: ignore
 from oslo_log import log as logging  # type: ignore
+from oslo_utils import excutils  # type: ignore
 
 from magnum_cluster_api import (
     clients,
@@ -459,15 +460,37 @@ class BaseDriver(driver.Driver):
         #              at once.
         self._validate_upgrade(cluster, cluster_template)
 
-        cluster.cluster_template_id = cluster_template.uuid
-        cluster.labels["kube_tag"] = cluster_template.labels["kube_tag"]
+        kube_tag = cluster_template.labels["kube_tag"]
+        node_groups = cluster.nodegroups
+        before = [
+            (obj, {field: getattr(obj, field) for field in names})
+            for obj, names in [(cluster, ("cluster_template_id", "labels"))]
+            + [(ng, ("status", "image_id", "labels")) for ng in node_groups]
+        ]
 
-        for ng in cluster.nodegroups:
-            ng.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
-            ng.image_id = cluster_template.image_id
-            ng.labels["kube_tag"] = cluster_template.labels["kube_tag"]
-            ng.save()
+        try:
+            cluster.cluster_template_id = cluster_template.uuid
+            # NOTE: A change inside of the dictionary would not be saved.
+            cluster.labels = {**cluster.labels, "kube_tag": kube_tag}
 
+            for ng in node_groups:
+                ng.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+                ng.image_id = cluster_template.image_id
+                ng.labels = {**(ng.labels or {}), "kube_tag": kube_tag}
+                ng.save()
+
+            self._apply_upgrade(context, cluster)
+        except Exception:
+            # NOTE: Magnum saves the cluster after a failure too, and the cluster
+            #       still runs what it ran before.
+            with excutils.save_and_reraise_exception():
+                for obj, values in before:
+                    for field, value in values.items():
+                        setattr(obj, field, value)
+                for ng in node_groups:
+                    ng.save()
+
+    def _apply_upgrade(self, context, cluster: magnum_objects.Cluster):
         # NOTE(mnaser): We run a full apply on the cluster regardless of the changes, since
         #               the expectation is that running an upgrade operation will change
         #               the cluster in some way.
@@ -726,6 +749,7 @@ class BaseDriver(driver.Driver):
     ):
         utils.validate_kube_tag(cluster_template.labels)
         utils.validate_network_driver(cluster_template.network_driver)
+        utils.validate_upgrade_path(cluster, cluster_template.labels["kube_tag"])
         # NOTE: The upgrade only takes the version from the template, so what
         #       runs the control plane stays the same.
         utils.validate_control_plane_provider(
