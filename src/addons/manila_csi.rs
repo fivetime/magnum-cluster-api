@@ -34,6 +34,11 @@ pub struct CSIManila {
 
     #[serde(rename = "clientCertificates")]
     client_certificates: ClientCertificates,
+
+    /// Added to the metadata of every new share as
+    /// `manila.csi.openstack.org/cluster`.
+    #[serde(rename = "clusterID")]
+    cluster_id: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -49,8 +54,18 @@ pub struct CSINodePlugin {
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
+pub struct CSIProvisioner {
+    image: ImageDetails,
+
+    /// Pass the PVC name and namespace and the PV name to the driver, which
+    /// adds them to the metadata of the share.
+    #[serde(rename = "extraCreateMetadata")]
+    extra_create_metadata: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub struct CSIControllerPlugin {
-    provisioner: CSIComponent,
+    provisioner: CSIProvisioner,
     snapshotter: CSIComponent,
     resizer: CSIComponent,
     tolerations: Vec<Toleration>,
@@ -93,6 +108,7 @@ impl TryFrom<magnum::Cluster> for CSIValues {
                     .image
                     .using_cluster::<Self>(&cluster, &cluster.labels.manila_csi_plugin_tag)?,
                 client_certificates: values.csimanila.client_certificates,
+                cluster_id: cluster.uuid.clone(),
             },
             nodeplugin: CSINodePlugin {
                 registrar: CSIComponent {
@@ -107,12 +123,13 @@ impl TryFrom<magnum::Cluster> for CSIValues {
                 }],
             },
             controllerplugin: CSIControllerPlugin {
-                provisioner: CSIComponent {
+                provisioner: CSIProvisioner {
                     image: values
                         .controllerplugin
                         .provisioner
                         .image
                         .using_cluster::<Self>(&cluster, &cluster.labels.csi_provisioner_tag)?,
+                    extra_create_metadata: true,
                 },
                 snapshotter: CSIComponent {
                     image: values
@@ -292,6 +309,8 @@ mod tests {
                 use_digest: Some(true),
             }
         );
+        assert_eq!(values.csimanila.cluster_id, cluster.uuid);
+        assert!(values.controllerplugin.provisioner.extra_create_metadata);
     }
 
     #[test]
@@ -408,6 +427,13 @@ mod tests {
         assert!(!manifests["manila-csi.yaml"].contains("tlshd"));
         assert!(!manifests["manila-csi.yaml"].contains("--client-cert-dir"));
         assert!(manifests["manila-csi.yaml"].contains("fsGroupPolicy: None"));
+        assert_eq!(
+            manifests["manila-csi.yaml"]
+                .matches("--cluster-id=\"sample-uuid\"")
+                .count(),
+            2
+        );
+        assert!(manifests["manila-csi.yaml"].contains("- \"--extra-create-metadata\""));
     }
 
     #[test]
