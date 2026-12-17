@@ -299,6 +299,22 @@ def test_parse_quantity(quantity, expected):
     assert float(utils.parse_quantity(quantity)) == expected
 
 
+@pytest.mark.parametrize(
+    "resource,quantity,expected",
+    [
+        ("cpu", "4000m", "4"),
+        ("cpu", "1500m", "1500m"),
+        ("cpu", "0.0001", "1m"),
+        ("memory", "8192Mi", "8Gi"),
+        ("memory", "1536Mi", "1536Mi"),
+        ("memory", "2048Gi", "2Ti"),
+        ("memory", "1M", "1Mi"),
+    ],
+)
+def test_format_quantity(resource, quantity, expected):
+    assert utils.format_quantity(resource, utils.parse_quantity(quantity)) == expected
+
+
 def test_parse_quantity_invalid():
     with pytest.raises(ValueError):
         utils.parse_quantity("2 GB")
@@ -308,9 +324,9 @@ def test_parse_quantity_invalid():
     "enabled,vcpus,ram,expected",
     [
         (False, 4, 8192, ("100m", "512Mi", "2", "2Gi", "1", "512Mi")),
-        (True, 4, 8192, ("200m", "2048Mi", "4000m", "8192Mi", "2000m", "2048Mi")),
+        (True, 4, 8192, ("200m", "2Gi", "4", "8Gi", "2", "2Gi")),
         # Only the memory grows
-        (True, 2, 4096, ("100m", "1024Mi", "2", "4096Mi", "1", "1024Mi")),
+        (True, 2, 4096, ("100m", "1Gi", "2", "4Gi", "1", "1Gi")),
         # The configuration is the minimum
         (True, 1, 1024, ("100m", "512Mi", "2", "2Gi", "1", "512Mi")),
     ],

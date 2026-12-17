@@ -417,6 +417,25 @@ def parse_quantity(quantity: str) -> decimal.Decimal:
     return decimal.Decimal(match[1]) * QUANTITY_SUFFIXES[match[2]]
 
 
+def format_quantity(resource: str, value: decimal.Decimal) -> str:
+    """
+    Format CPU or memory in the canonical form of Kubernetes, rounded up.
+
+    The Kamaji control plane provider writes quantities back in that form. With any
+    other, it and the topology controller would overwrite each other forever.
+    """
+    if resource == "cpu":
+        cpu = math.ceil(value * 1000)
+        return f"{cpu}m" if cpu % 1000 else str(cpu // 1000)
+
+    memory = math.ceil(value / 2**20)
+    suffixes = ["Mi", "Gi", "Ti"]
+    while memory % 1024 == 0 and len(suffixes) > 1:
+        memory //= 1024
+        suffixes.pop(0)
+    return f"{memory}{suffixes[0]}"
+
+
 def get_hosted_control_plane_config(flavor: sdk_flavor.Flavor | None = None) -> dict:
     """
     Get the value of the ``hostedControlPlane`` variable of the ClusterClass.
@@ -434,10 +453,7 @@ def get_hosted_control_plane_config(flavor: sdk_flavor.Flavor | None = None) -> 
     def scale(resource: str, quantity: str) -> str:
         if factors.get(resource, 1) == 1:
             return quantity
-        value = parse_quantity(quantity) * factors[resource]
-        if resource == "cpu":
-            return f"{math.ceil(value * 1000)}m"
-        return f"{math.ceil(value / 2**20)}Mi"
+        return format_quantity(resource, parse_quantity(quantity) * factors[resource])
 
     def resources(component: str) -> dict:
         # Without empty maps, see the patches of the ClusterClass.
