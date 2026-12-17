@@ -209,12 +209,25 @@ class Machine(NamespacedAPIObject):
         if provider_id:
             return provider_id.split("/")[-1]
 
+        return self._server_status.get("instanceID")
+
+    @property
+    def server_failed(self) -> bool:
+        """Whether the server could not be created, so the machine never was a node."""
+        return (
+            not self.obj["spec"].get("providerID")
+            and not self.obj.get("status", {}).get("nodeRef")
+            and self._server_status.get("instanceState") == "ERROR"
+        )
+
+    @property
+    def _server_status(self) -> dict:
         server = OpenStackServer.objects(
             self.api, namespace=self.namespace
         ).get_or_none(name=self.obj["spec"]["infrastructureRef"]["name"])
         if server is None:
-            return None
-        return server.obj.get("status", {}).get("instanceID")
+            return {}
+        return server.obj.get("status", {})
 
 
 class OpenStackServer(NamespacedAPIObject):

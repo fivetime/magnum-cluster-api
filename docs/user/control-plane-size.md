@@ -31,7 +31,8 @@ change.
 - The project needs quota for one more control plane node during that time.
 - Everything that somebody changed by hand on the old nodes is lost.
 
-The same request with the old flavor goes back.  Smaller flavors are possible
+The same request with the old flavor goes back, also while the update can't finish
+because there is no host for the new flavor.  It replaces the nodes again.  Smaller flavors are possible
 too, from 2 VCPUs and 1700 MB of memory on.
 
 ## Limits

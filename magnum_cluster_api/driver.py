@@ -1006,6 +1006,8 @@ class BaseDriver(driver.Driver):
                     changed = True
 
             if not changed:
+                if flavor_id:
+                    self._delete_failed_control_plane_machines(cluster)
                 return
         else:
             utils.ensure_worker_server_group(
@@ -1030,11 +1032,35 @@ class BaseDriver(driver.Driver):
 
         utils.kube_apply_patch(cluster_resource)
 
+        if nodegroup.role == "master" and flavor_id:
+            self._delete_failed_control_plane_machines(cluster)
+
         nodegroup.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
         nodegroup.save()
 
         cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
         cluster.save()
+
+    def _delete_failed_control_plane_machines(self, cluster: magnum_objects.Cluster):
+        """
+        Delete the control plane machines whose server could not be created.
+
+        The control plane provider does nothing while it waits for such a machine, not
+        even after a change to a flavor that works. Only the health check would delete
+        it, after some time and unless auto healing is off.
+        """
+        machines = objects.Machine.objects(
+            self.k8s_api, namespace="magnum-system"
+        ).filter(
+            selector={
+                "cluster.x-k8s.io/cluster-name": cluster.stack_id,
+                "cluster.x-k8s.io/control-plane": "",
+            },
+        )
+        for machine in machines:
+            if machine.server_failed:
+                LOG.info("Deleting machine %s, it has no server", machine.name)
+                machine.delete()
 
     @cluster_lock_wrapper
     def delete_nodegroup(

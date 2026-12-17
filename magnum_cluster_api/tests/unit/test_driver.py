@@ -1401,6 +1401,9 @@ def test_update_control_plane_node_group(
     )
     mocker.patch("magnum_cluster_api.utils.validate_nodegroup")
     update = mocker.patch("magnum_cluster_api.utils.kube_apply_patch")
+    clean_up = mocker.patch.object(
+        ubuntu_driver, "_delete_failed_control_plane_machines"
+    )
     flavors = [
         sdk_flavor.Flavor(id=f"{name}-id", name=name) for name in ("small", "large")
     ]
@@ -1409,9 +1412,9 @@ def test_update_control_plane_node_group(
     ).return_value.list_flavors.return_value = flavors
     node_group = mocker.Mock(role="master", node_count=replicas)
 
-    ubuntu_driver._update_nodegroup(
-        context, mocker.Mock(labels={}), node_group, flavor_id=flavor_id
-    )
+    cluster = mocker.Mock(labels={}, status="UPDATE_COMPLETE")
+
+    ubuntu_driver._update_nodegroup(context, cluster, node_group, flavor_id=flavor_id)
 
     topology = capi_cluster.obj["spec"]["topology"]
     assert (
@@ -1420,6 +1423,50 @@ def test_update_control_plane_node_group(
     ) == (expected or (3, "small"))
     assert topology["variables"][0] == {"name": "flavor", "value": "worker"}
     assert update.called is bool(expected)
+    assert clean_up.called is bool(flavor_id)
+    assert cluster.status == ("UPDATE_IN_PROGRESS" if expected else "UPDATE_COMPLETE")
+
+
+@pytest.mark.parametrize(
+    "spec,status,server_state,deleted",
+    [
+        ({}, {}, "ERROR", True),
+        ({}, {}, "BUILD", False),
+        ({}, {}, None, False),
+        # These were nodes, so they may be a member of etcd
+        ({"providerID": "openstack:///id"}, {}, "ERROR", False),
+        ({}, {"nodeRef": {"name": "node"}}, "ERROR", False),
+    ],
+)
+def test_delete_failed_control_plane_machines(
+    mocker, ubuntu_driver, spec, status, server_state, deleted
+):
+    ubuntu_driver.k8s_api = mocker.Mock()
+    machine = objects.Machine(
+        ubuntu_driver.k8s_api,
+        {
+            "metadata": {"name": "machine", "namespace": "magnum-system"},
+            "spec": {"infrastructureRef": {"name": "machine"}, **spec},
+            "status": status,
+        },
+    )
+    mocker.patch(
+        "magnum_cluster_api.objects.Machine.objects"
+    ).return_value.filter.return_value = [machine]
+    mocker.patch(
+        "magnum_cluster_api.objects.OpenStackServer.objects"
+    ).return_value.get_or_none.return_value = (
+        mocker.Mock(obj={"status": {"instanceState": server_state}})
+        if server_state
+        else None
+    )
+    delete = mocker.patch.object(objects.Machine, "delete")
+
+    ubuntu_driver._delete_failed_control_plane_machines(
+        mocker.Mock(stack_id="kube-abcde")
+    )
+
+    assert delete.called is deleted
 
 
 @pytest.mark.parametrize(
