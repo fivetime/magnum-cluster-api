@@ -796,17 +796,18 @@ def validate_control_plane_flavor(
     except exception.FlavorNotFound:
         # NOTE: The operator may have retired the flavor.
         current = None
-    if current is not None:
-        if current.id == flavor.id:
-            return
-        architectures = [
-            (f.extra_specs or {}).get("hw:architecture") for f in (current, flavor)
-        ]
-        if all(architectures) and architectures[0] != architectures[1]:
-            refuse(
-                f"the nodes run on {architectures[0]}, the flavor is for "
-                f"{architectures[1]}"
-            )
+    if current is not None and current.id == flavor.id:
+        return
+
+    # NOTE: The image tells best what the nodes need. Flavors often have no
+    #       architecture.
+    image_id = nodegroup.image_id or cluster.cluster_template.image_id
+    needed = getattr(lookup_image(osc, image_id), "architecture", None) or (
+        (current.extra_specs or {}).get("hw:architecture") if current else None
+    )
+    offered = (flavor.extra_specs or {}).get("hw:architecture")
+    if needed and offered and needed != offered:
+        refuse(f"the nodes run on {needed}, the flavor is for {offered}")
 
     # NOTE: The quota that an administrator sees is the one of their own project.
     if ctx.project_id != cluster.project_id:

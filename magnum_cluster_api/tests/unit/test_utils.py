@@ -896,6 +896,10 @@ def _flavor(name, vcpus=4, ram=8192, architecture=None):
         ({"master_lb_enabled": False}, "large", "load balancer"),
         ({"labels": {"control_plane_provider": "kamaji"}}, "large", "hosted"),
         ({"flavor_id": "retired"}, "large", None),
+        # The image decides when the flavors don't say it
+        ({"flavor_id": "smaller-id"}, "arm", "x86_64, the flavor is for aarch64"),
+        ({"image_architecture": None}, "arm", "x86_64, the flavor is for aarch64"),
+        ({"image_architecture": None, "flavor_id": "smaller-id"}, "arm", None),
     ],
 )
 def test_validate_control_plane_flavor(mocker, changes, flavor, error):
@@ -915,6 +919,12 @@ def test_validate_control_plane_flavor(mocker, changes, flavor, error):
         total_cores_used=8,
         total_ram=-1,
         total_ram_used=40960,
+    )
+    mocker.patch(
+        "magnum_cluster_api.utils.lookup_image",
+        return_value=mocker.Mock(
+            architecture=changes.get("image_architecture", "x86_64")
+        ),
     )
     cluster = mocker.Mock(
         project_id=changes.get("project_id", "project"),

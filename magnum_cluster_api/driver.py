@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import pykube  # type: ignore
 from heatclient import exc  # type: ignore
 from magnum import objects as magnum_objects  # type: ignore
 from magnum.common import exception as magnum_exception  # type: ignore
@@ -37,6 +38,8 @@ from magnum_cluster_api import (
 )
 
 LOG = logging.getLogger(__name__)
+
+UPDATE_CONFLICT_RETRIES = 3
 
 
 def cluster_lock_wrapper(func):
@@ -975,6 +978,25 @@ class BaseDriver(driver.Driver):
         self._update_nodegroup(context, cluster, nodegroup)
 
     def _update_nodegroup(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        nodegroup: magnum_objects.NodeGroup,
+        flavor_id: str | None = None,
+    ):
+        # NOTE: The topology controller writes to the Cluster, too, such as while a
+        #       previous change rolls out. Read it again and repeat after a conflict.
+        for attempt in range(UPDATE_CONFLICT_RETRIES):
+            try:
+                return self._update_nodegroup_once(
+                    context, cluster, nodegroup, flavor_id=flavor_id
+                )
+            except pykube.exceptions.HTTPError as e:
+                if e.code != 409 or attempt == UPDATE_CONFLICT_RETRIES - 1:
+                    raise
+                LOG.info("Conflict while updating %s, retrying", cluster.stack_id)
+
+    def _update_nodegroup_once(
         self,
         context,
         cluster: magnum_objects.Cluster,

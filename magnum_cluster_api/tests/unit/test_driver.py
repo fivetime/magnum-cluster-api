@@ -1427,6 +1427,35 @@ def test_update_control_plane_node_group(
     assert cluster.status == ("UPDATE_IN_PROGRESS" if expected else "UPDATE_COMPLETE")
 
 
+@pytest.mark.parametrize("code,calls", [(409, 2), (500, 1)])
+def test_update_nodegroup_retries_conflicts(
+    context, mocker, ubuntu_driver, code, calls
+):
+    error = pykube.exceptions.HTTPError(code, "conflict")
+    once = mocker.patch.object(
+        ubuntu_driver, "_update_nodegroup_once", side_effect=[error, None]
+    )
+
+    if code == 409:
+        ubuntu_driver._update_nodegroup(context, mocker.Mock(), mocker.Mock())
+    else:
+        with pytest.raises(pykube.exceptions.HTTPError):
+            ubuntu_driver._update_nodegroup(context, mocker.Mock(), mocker.Mock())
+
+    assert once.call_count == calls
+
+
+def test_update_nodegroup_gives_up_after_conflicts(context, mocker, ubuntu_driver):
+    mocker.patch.object(
+        ubuntu_driver,
+        "_update_nodegroup_once",
+        side_effect=pykube.exceptions.HTTPError(409, "conflict"),
+    )
+
+    with pytest.raises(pykube.exceptions.HTTPError):
+        ubuntu_driver._update_nodegroup(context, mocker.Mock(), mocker.Mock())
+
+
 @pytest.mark.parametrize(
     "spec,status,server_state,deleted",
     [
