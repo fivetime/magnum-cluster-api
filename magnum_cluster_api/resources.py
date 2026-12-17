@@ -996,7 +996,9 @@ def mutate_machine_deployment(
         {
             "class": "default-worker",
             "name": node_group.name,
-            "machineHealthCheck": {"enable": utils.get_auto_healing_enabled(cluster)},
+            "machineHealthCheck": {
+                "enable": utils.get_node_group_auto_healing_enabled(cluster, node_group)
+            },
             "variables": {
                 "overrides": [
                     {

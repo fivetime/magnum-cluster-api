@@ -259,7 +259,24 @@ is often accomplished by deploying a driver on each node.
 
    Enable auto-healing for the cluster.  This will automatically replace failed
    nodes in the cluster with new nodes (after 5 minutes of not being ready)
-   and stops further remediation if more than 40% of the cluster is unhealthy.
+   and stops further remediation if more than 80% of a node group is unhealthy.
+
+   A node counts as failed when it is not ready, whatever the reason: it was shut
+   down, it lost its network, or its kubelet stopped.  The new node has a new
+   system disk, so data that is not on a persistent volume is lost.
+
+   The label can be set on a cluster or on a node group, and the one of the node
+   group wins.  To keep the nodes of one node group, such as those that hold local
+   data, add the node group with the label:
+
+   ```console
+   $ openstack coe nodegroup create my-cluster stateful --node-count 3 \
+       --merge-labels --labels auto_healing_enabled=false
+   ```
+
+   This also works for a cluster that already exists.  The label of a node group
+   cannot be changed later.  A node of such a node group that is not ready stays
+   until it comes back or is removed by hand.
 
    Default value: `true`
 

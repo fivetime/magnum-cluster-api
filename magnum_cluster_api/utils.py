@@ -374,6 +374,21 @@ def get_auto_healing_enabled(cluster: magnum_objects.Cluster) -> bool:
     return get_cluster_label_as_bool(cluster, "auto_healing_enabled", True)
 
 
+def get_node_group_auto_healing_enabled(
+    cluster: magnum_objects.Cluster, node_group: magnum_objects.NodeGroup
+) -> bool:
+    """
+    Tell if Cluster API replaces the nodes of a node group that stay not ready.
+
+    The label of the node group wins over the one of the cluster, so a cluster can
+    keep the nodes of one node group, such as those with local data, and still heal
+    the others.
+    """
+    if "auto_healing_enabled" in (node_group.labels or {}):
+        return get_node_group_label_as_bool(node_group, "auto_healing_enabled", True)
+    return get_auto_healing_enabled(cluster)
+
+
 def get_cluster_container_infra_prefix(cluster: magnum_objects.Cluster) -> str:
     return cluster.labels.get("container_infra_prefix", "")
 

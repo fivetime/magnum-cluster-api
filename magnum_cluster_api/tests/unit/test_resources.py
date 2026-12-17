@@ -494,6 +494,43 @@ def test_new_machine_deployment_describes_itself_in_server_metadata(context, moc
 
 
 @pytest.mark.parametrize(
+    "cluster_labels,node_group_labels,heals",
+    [
+        ({}, {}, True),
+        ({}, {"auto_healing_enabled": "false"}, False),
+        ({"auto_healing_enabled": "false"}, {}, False),
+        ({"auto_healing_enabled": "false"}, {"auto_healing_enabled": "true"}, True),
+        ({"auto_healing_enabled": "true"}, {"auto_healing_enabled": "false"}, False),
+    ],
+)
+def test_machine_deployment_heals_per_node_group(
+    context, mocker, cluster_labels, node_group_labels, heals
+):
+    cluster = utils.get_test_cluster(context, labels=cluster_labels)
+    node_group = utils.get_test_nodegroup(context, labels=node_group_labels)
+    _patch_new_machine_deployment_dependencies(mocker)
+
+    md = resources.mutate_machine_deployment(context, cluster, node_group)
+
+    assert md["machineHealthCheck"] == {"enable": heals}
+
+
+def test_machine_deployment_keeps_health_check_on_update(context, mocker):
+    """The label of a cluster that changed must not reach an existing node group."""
+    cluster = utils.get_test_cluster(context)
+    node_group = utils.get_test_nodegroup(
+        context, labels={"auto_healing_enabled": "false"}
+    )
+    _patch_new_machine_deployment_dependencies(mocker)
+    md = resources.mutate_machine_deployment(context, cluster, node_group)
+
+    node_group.labels = {}
+    md = resources.mutate_machine_deployment(context, cluster, node_group, md)
+
+    assert md["machineHealthCheck"] == {"enable": False}
+
+
+@pytest.mark.parametrize(
     "cluster_labels,node_group_labels,scales",
     [
         ({}, {}, False),
