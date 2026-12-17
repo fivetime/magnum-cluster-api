@@ -154,6 +154,10 @@ class OpenStackClients(clients.OpenStackClients):
     def list_flavors(self):
         return list(self.compute().flavors())
 
+    def get_compute_limits(self):
+        """Return the quota of the current project, and what it uses of it."""
+        return self.compute().get_limits().absolute
+
     def list_server_groups(self, all_projects=False):
         return list(self.compute().server_groups(all_projects=all_projects))
 

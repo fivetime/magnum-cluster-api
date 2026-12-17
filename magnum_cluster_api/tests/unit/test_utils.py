@@ -26,6 +26,7 @@ from eventlet import tpool  # type: ignore
 from magnum.common import exception
 from magnum.tests.unit.objects import utils as magnum_test_utils  # type: ignore
 from openstack import connection as sdk_connection
+from openstack.compute.v2 import flavor as sdk_flavor
 from openstack.load_balancer.v2 import load_balancer as sdk_load_balancer
 from oslo_serialization import base64, jsonutils
 from oslo_utils import uuidutils
@@ -862,3 +863,80 @@ def test_validate_server_metadata_rejects(value):
 @pytest.mark.parametrize("labels", [None, {}, {"server_metadata": ""}])
 def test_validate_server_metadata_is_optional(labels):
     assert utils.validate_server_metadata(labels) == {}
+
+
+def _flavor(name, vcpus=4, ram=8192, architecture=None):
+    return sdk_flavor.Flavor(
+        id=f"{name}-id",
+        name=name,
+        vcpus=vcpus,
+        ram=ram,
+        extra_specs={"hw:architecture": architecture} if architecture else {},
+    )
+
+
+@pytest.mark.parametrize(
+    "changes,flavor,error",
+    [
+        ({}, "large", None),
+        # Smaller is fine too, as long as kubeadm accepts it
+        ({}, "smaller", None),
+        ({}, "tiny", "needs 2 VCPUs"),
+        ({}, "arm", "aarch64"),
+        ({}, "huge", "64 VCPUs at first, the quota has 12 left"),
+        # One for each new node and one to replace the others
+        ({"node_count": 5}, "large", "24 VCPUs at first"),
+        # Nothing changes
+        ({"flavor_id": "huge"}, "huge", None),
+        # Such as to go back to the old flavor when the update is stuck
+        ({"status": "UPDATE_FAILED"}, "huge", None),
+        # The quota would be the one of the administrator
+        ({"project_id": "other"}, "huge", None),
+        ({"role": "worker"}, "large", "only the control plane"),
+        ({"master_lb_enabled": False}, "large", "load balancer"),
+        ({"labels": {"control_plane_provider": "kamaji"}}, "large", "hosted"),
+        ({"flavor_id": "retired"}, "large", None),
+    ],
+)
+def test_validate_control_plane_flavor(mocker, changes, flavor, error):
+    osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api").return_value
+    osc.list_flavors.return_value = [
+        _flavor("small", architecture="x86_64"),
+        _flavor("large", vcpus=8, ram=16384, architecture="x86_64"),
+        _flavor("smaller", vcpus=2, ram=2048),
+        _flavor("tiny", vcpus=1),
+        _flavor("arm", architecture="aarch64"),
+        _flavor("huge", vcpus=64),
+    ]
+    osc.get_compute_limits.return_value = mocker.Mock(
+        instances=10,
+        instances_used=5,
+        total_cores=20,
+        total_cores_used=8,
+        total_ram=-1,
+        total_ram_used=40960,
+    )
+    cluster = mocker.Mock(
+        project_id=changes.get("project_id", "project"),
+        master_lb_enabled=changes.get("master_lb_enabled", True),
+        labels=changes.get("labels", {}),
+        status=changes.get("status", "UPDATE_COMPLETE"),
+    )
+    node_group = mocker.Mock(
+        role=changes.get("role", "master"),
+        flavor_id=changes.get("flavor_id", "small-id"),
+        node_count=3,
+    )
+    args = (
+        mocker.Mock(project_id="project"),
+        cluster,
+        node_group,
+        flavor,
+        changes.get("node_count", 3),
+    )
+
+    if error is None:
+        utils.validate_control_plane_flavor(*args)
+    else:
+        with pytest.raises(exceptions.UnsupportedFlavorChange, match=error):
+            utils.validate_control_plane_flavor(*args)

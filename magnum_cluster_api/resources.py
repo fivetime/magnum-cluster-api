@@ -1533,7 +1533,9 @@ class Cluster(ClusterBase):
                             [
                                 {
                                     "name": "hostedControlPlane",
-                                    "value": utils.get_hosted_control_plane_config(),
+                                    "value": utils.get_hosted_control_plane_config(
+                                        control_plane_flavor
+                                    ),
                                 }
                             ]
                             if hosted

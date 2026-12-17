@@ -132,6 +132,15 @@ Options under this group are used for control planes that Kamaji hosts, see
     **Type**: `dict`
     **Default value**: `cpu:500m,memory:512Mi`
 
+`scale_with_master_flavor`
+
+:   Give bigger control planes to the clusters with a bigger master flavor. The
+    limits of kube-apiserver are the VCPUs and the memory of the flavor, and the
+    other requests and limits grow by the same factor. The resources in this
+    section are the minimum. By default, they apply to every cluster.
+    **Type**: `boolean`
+    **Default value**: `False`
+
 ## manila_client
 Options under this group are used for configuring Manila client.
 

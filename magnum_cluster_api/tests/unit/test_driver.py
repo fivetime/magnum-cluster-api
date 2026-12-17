@@ -1119,13 +1119,19 @@ def test_update_cluster_control_plane_status_waits_for_every_node(
     context, mocker, ubuntu_driver, status, version, expected
 ):
     ubuntu_driver.k8s_api = mocker.Mock()
-    cluster = mocker.Mock()
+    cluster = mocker.Mock(labels={})
     cluster.default_ng_master = mocker.Mock(
         node_count=3, status=fields.ClusterStatus.CREATE_IN_PROGRESS
     )
     mocker.patch(
-        "magnum_cluster_api.objects.Cluster.for_magnum_cluster_or_none"
-    ).return_value.obj = {"spec": {"topology": {"version": "v1.37.3"}}}
+        "magnum_cluster_api.objects.Cluster.for_magnum_cluster_or_none",
+        return_value=_capi_cluster(),
+    )
+    mocker.patch(
+        "magnum_cluster_api.objects.OpenStackMachine.objects"
+    ).return_value.filter.return_value = [
+        mocker.Mock(obj={"spec": {"flavor": "small"}})
+    ]
     mocker.patch(
         "magnum_cluster_api.resources.get_control_plane",
         return_value=objects.KubeadmControlPlane(
@@ -1350,4 +1356,121 @@ def test_resize_cluster_with_machines_without_server(
         )
 
     assert sorted(marked) == expected
-    update.assert_called_once_with(context, cluster, node_group)
+    update.assert_called_once_with(context, cluster, node_group, flavor_id=None)
+
+
+def _capi_cluster(flavor="small", replicas=3):
+    return objects.Cluster(
+        None,
+        {
+            "metadata": {"name": "kube-abcde", "namespace": "magnum-system"},
+            "spec": {
+                "topology": {
+                    "version": "v1.37.3",
+                    "controlPlane": {"replicas": replicas},
+                    "variables": [
+                        {"name": "flavor", "value": "worker"},
+                        {"name": "controlPlaneFlavor", "value": flavor},
+                    ],
+                }
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "replicas,flavor_id,expected",
+    [
+        (3, "large-id", (3, "large")),
+        (3, "large", (3, "large")),
+        (5, "large", (5, "large")),
+        (5, None, (5, "small")),
+        # Nothing changes
+        (3, "small-id", None),
+        (3, None, None),
+    ],
+)
+def test_update_control_plane_node_group(
+    context, mocker, ubuntu_driver, replicas, flavor_id, expected
+):
+    ubuntu_driver.k8s_api = mocker.Mock()
+    capi_cluster = _capi_cluster()
+    mocker.patch(
+        "magnum_cluster_api.objects.Cluster.for_magnum_cluster",
+        return_value=capi_cluster,
+    )
+    mocker.patch("magnum_cluster_api.utils.validate_nodegroup")
+    update = mocker.patch("magnum_cluster_api.utils.kube_apply_patch")
+    flavors = [
+        sdk_flavor.Flavor(id=f"{name}-id", name=name) for name in ("small", "large")
+    ]
+    mocker.patch(
+        "magnum_cluster_api.clients.get_openstack_api"
+    ).return_value.list_flavors.return_value = flavors
+    node_group = mocker.Mock(role="master", node_count=replicas)
+
+    ubuntu_driver._update_nodegroup(
+        context, mocker.Mock(labels={}), node_group, flavor_id=flavor_id
+    )
+
+    topology = capi_cluster.obj["spec"]["topology"]
+    assert (
+        topology["controlPlane"]["replicas"],
+        capi_cluster.get_variable("controlPlaneFlavor"),
+    ) == (expected or (3, "small"))
+    assert topology["variables"][0] == {"name": "flavor", "value": "worker"}
+    assert update.called is bool(expected)
+
+
+@pytest.mark.parametrize(
+    "machines,expected",
+    [
+        (["large", "large", "large"], fields.ClusterStatus.UPDATE_COMPLETE),
+        # The control plane still reports that the old nodes are up to date
+        (["small", "small", "small"], fields.ClusterStatus.UPDATE_IN_PROGRESS),
+        (["small", "large", "large"], fields.ClusterStatus.UPDATE_IN_PROGRESS),
+    ],
+)
+def test_update_cluster_control_plane_status_waits_for_flavor(
+    context, mocker, ubuntu_driver, machines, expected
+):
+    ubuntu_driver.k8s_api = mocker.Mock()
+    cluster = mocker.Mock(stack_id="kube-abcde", labels={})
+    cluster.default_ng_master = mocker.Mock(
+        node_count=3, status=fields.ClusterStatus.UPDATE_IN_PROGRESS
+    )
+    mocker.patch(
+        "magnum_cluster_api.objects.Cluster.for_magnum_cluster_or_none",
+        return_value=_capi_cluster(flavor="large"),
+    )
+    mocker.patch(
+        "magnum_cluster_api.resources.get_control_plane",
+        return_value=objects.KubeadmControlPlane(
+            None,
+            {
+                "metadata": {"generation": 1},
+                "spec": {"version": "v1.37.3"},
+                "status": {
+                    "observedGeneration": 1,
+                    "ready": True,
+                    "replicas": 3,
+                    "updatedReplicas": 3,
+                    "readyReplicas": 3,
+                },
+            },
+        ),
+    )
+    machine_filter = mocker.patch(
+        "magnum_cluster_api.objects.OpenStackMachine.objects"
+    ).return_value.filter
+    machine_filter.return_value = [
+        mocker.Mock(obj={"spec": {"flavor": flavor}}) for flavor in machines
+    ]
+
+    ubuntu_driver.update_cluster_control_plane_status(context, cluster)
+
+    assert cluster.default_ng_master.status == expected
+    assert machine_filter.call_args.kwargs["selector"] == {
+        "cluster.x-k8s.io/cluster-name": "kube-abcde",
+        "cluster.x-k8s.io/control-plane": "",
+    }

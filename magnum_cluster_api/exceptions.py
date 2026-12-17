@@ -112,6 +112,10 @@ class UnsupportedHostedControlPlaneVersion(exception.InvalidParameterValue):
     )
 
 
+class UnsupportedFlavorChange(exception.InvalidParameterValue):
+    message = _("Cannot change the flavor of the node group: %(reason)s.")
+
+
 class MachineInvalidName(exception.InvalidName):
     message = _("Expected a lowercase RFC 1123 subdomain name, got %(name)s.")
 

@@ -51,7 +51,8 @@ nodes open.
 ## Differences for the users
 
 - `master_count` is the number of replicas of the control plane.
-  `master_flavor` has no effect.
+- `master_flavor` only has an effect with `scale_with_master_flavor`, see
+  [Size of the control planes](#size-of-the-control-planes).
 - The label `master_lb_floating_ip_enabled` has no effect.
 - There are no Keystone tokens for the Kubernetes API, because the webhook that
   checks them runs on control plane nodes.  Users get their credentials with
@@ -60,3 +61,24 @@ nodes open.
   `control_plane_availability_zones`, `etcd_volume_size`,
   `keystone_auth_enabled`, `kubelet_serving_cert_verification_enabled`.
 - The type of control plane of an existing cluster can't change.
+
+## Size of the control planes
+
+By default, every hosted control plane gets the requests and limits from the
+`[kamaji]` section.  With `scale_with_master_flavor = true`, they are the
+minimum, and a cluster with a bigger master flavor gets more: the limits of
+kube-apiserver are the VCPUs and the memory of the flavor, and all the other
+requests and limits grow by the same factor.
+
+For example, with the default values, a master flavor with 4 VCPUs and 8 GB of
+memory gives these resources to the pods:
+
+| Component               | Requests    | Limits     |
+| ----------------------- | ----------- | ---------- |
+| kube-apiserver          | 200m, 2 GiB | 4, 8 GiB   |
+| kube-controller-manager | 100m, 512 MiB | 2, 4 GiB |
+| kube-scheduler          | 40m, 256 MiB | 1, 2 GiB  |
+
+Existing clusters get the new values with their next upgrade, or when a user
+[changes the flavor](../user/control-plane-size.md).  Make sure that the nodes
+which run the control planes have enough memory first.

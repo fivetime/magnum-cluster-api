@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import decimal
 import json
+import math
 import re
 import string
 import sys
@@ -53,6 +55,23 @@ AVAILABLE_SERVER_GROUP_POLICIES = [
     "soft-affinity",
     "soft-anti-affinity",
 ]
+QUANTITY_SUFFIXES = {
+    "m": decimal.Decimal("0.001"),
+    "": 1,
+    "k": 10**3,
+    "M": 10**6,
+    "G": 10**9,
+    "T": 10**12,
+    "Ki": 2**10,
+    "Mi": 2**20,
+    "Gi": 2**30,
+    "Ti": 2**40,
+}
+
+# What kubeadm asks for, it refuses to start a control plane node with less.
+CONTROL_PLANE_MIN_VCPUS = 2
+CONTROL_PLANE_MIN_RAM = 1700
+
 CONF = cfg.CONF
 LOG = logging.getLogger(__name__)
 
@@ -390,13 +409,43 @@ def get_keystone_auth_enabled(cluster: magnum_objects.Cluster) -> bool:
     )
 
 
-def get_hosted_control_plane_config() -> dict:
-    """Get the value of the ``hostedControlPlane`` variable of the ClusterClass."""
+def parse_quantity(quantity: str) -> decimal.Decimal:
+    """Parse a Kubernetes quantity, such as ``100m`` or ``512Mi``."""
+    match = re.fullmatch(r"([0-9.]+)([A-Za-z]*)", quantity.strip())
+    if not match or match[2] not in QUANTITY_SUFFIXES:
+        raise ValueError(f"Invalid quantity: {quantity}")
+    return decimal.Decimal(match[1]) * QUANTITY_SUFFIXES[match[2]]
+
+
+def get_hosted_control_plane_config(flavor: sdk_flavor.Flavor | None = None) -> dict:
+    """
+    Get the value of the ``hostedControlPlane`` variable of the ClusterClass.
+
+    :param flavor: The master flavor of the cluster.
+    """
+    factors = {}
+    if CONF.kamaji.scale_with_master_flavor and flavor is not None:
+        limits = CONF.kamaji.api_server_limits
+        for resource, size in (("cpu", flavor.vcpus), ("memory", flavor.ram * 2**20)):
+            # NOTE: Without a limit, the API server can already take what it needs.
+            if resource in limits:
+                factors[resource] = max(size / parse_quantity(limits[resource]), 1)
+
+    def scale(resource: str, quantity: str) -> str:
+        if factors.get(resource, 1) == 1:
+            return quantity
+        value = parse_quantity(quantity) * factors[resource]
+        if resource == "cpu":
+            return f"{math.ceil(value * 1000)}m"
+        return f"{math.ceil(value / 2**20)}Mi"
 
     def resources(component: str) -> dict:
         # Without empty maps, see the patches of the ClusterClass.
         return {
-            kind: dict(CONF.kamaji[f"{component}_{kind}"])
+            kind: {
+                resource: scale(resource, quantity)
+                for resource, quantity in CONF.kamaji[f"{component}_{kind}"].items()
+            }
             for kind in ("requests", "limits")
             if CONF.kamaji[f"{component}_{kind}"]
         }
@@ -684,6 +733,86 @@ def lookup_flavor(
         if f.name == flavor or f.id == flavor:
             return f
     raise exception.FlavorNotFound(flavor=flavor)
+
+
+def validate_control_plane_flavor(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    nodegroup: magnum_objects.NodeGroup,
+    flavor_id: str,
+    node_count: int,
+):
+    """
+    Check if the control plane nodes can be replaced by ones with another flavor.
+
+    Cluster API creates a new node before it removes an old one, so without these
+    checks a bad request would only show up as an update that never finishes.
+
+    A hosted control plane has no nodes. Its pods get other resources instead, if the
+    operator allows that.
+    """
+
+    def refuse(reason: str):
+        raise mcapi_exceptions.UnsupportedFlavorChange(reason=reason)
+
+    if nodegroup.role != "master":
+        refuse("only the control plane supports this, add a node group instead")
+    if is_control_plane_hosted(cluster):
+        if not CONF.kamaji.scale_with_master_flavor:
+            refuse("all the hosted control planes in this cloud have the same size")
+        return
+    if not cluster.master_lb_enabled:
+        refuse(
+            "without a load balancer, the address of the API server belongs to the "
+            "node that would be replaced"
+        )
+
+    osc = clients.get_openstack_api(ctx)
+    flavor = lookup_flavor(osc, flavor_id)
+    if flavor.vcpus < CONTROL_PLANE_MIN_VCPUS or flavor.ram < CONTROL_PLANE_MIN_RAM:
+        refuse(
+            f"a control plane node needs {CONTROL_PLANE_MIN_VCPUS} VCPUs and "
+            f"{CONTROL_PLANE_MIN_RAM} MB of memory"
+        )
+
+    try:
+        current = lookup_flavor(osc, nodegroup.flavor_id or cluster.master_flavor_id)
+    except exception.FlavorNotFound:
+        # NOTE: The operator may have retired the flavor.
+        current = None
+    if current is not None:
+        if current.id == flavor.id:
+            return
+        architectures = [
+            (f.extra_specs or {}).get("hw:architecture") for f in (current, flavor)
+        ]
+        if all(architectures) and architectures[0] != architectures[1]:
+            refuse(
+                f"the nodes run on {architectures[0]}, the flavor is for "
+                f"{architectures[1]}"
+            )
+
+    # NOTE: The quota that an administrator sees is the one of their own project.
+    if ctx.project_id != cluster.project_id:
+        return
+    # NOTE: Going back to the old flavor has to work while the change is stuck, and
+    #       it may not need a new node.
+    if not cluster.status.endswith("_COMPLETE"):
+        return
+    limits = osc.get_compute_limits()
+    nodes = 1 + max(node_count - nodegroup.node_count, 0)
+    for name, needed, limit, used in (
+        ("instances", nodes, limits.instances, limits.instances_used),
+        ("VCPUs", nodes * flavor.vcpus, limits.total_cores, limits.total_cores_used),
+        ("MB of memory", nodes * flavor.ram, limits.total_ram, limits.total_ram_used),
+    ):
+        if limit is None or limit < 0:
+            continue
+        if limit - (used or 0) < needed:
+            refuse(
+                f"the new nodes need {needed} {name} at first, the quota has "
+                f"{max(limit - (used or 0), 0)} left"
+            )
 
 
 def lookup_image(cli: clients.OpenStackClients, image_ref: str) -> dict:

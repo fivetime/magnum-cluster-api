@@ -15,6 +15,7 @@
 import configparser
 import copy
 import io
+import typing
 
 import pykube  # type: ignore
 import yaml
@@ -328,6 +329,23 @@ class Cluster(NamespacedAPIObject):
                 self.get_machine_deployment_index(name)
             ]
         )
+
+    def get_variable(self, name: str) -> typing.Any:
+        for variable in self.obj["spec"]["topology"].get("variables", []):
+            if variable["name"] == name:
+                return variable["value"]
+        return None
+
+    def set_variable(self, name: str, value: typing.Any) -> bool:
+        """Set a variable of the topology, and return whether that changes it."""
+        variables = self.obj["spec"]["topology"].setdefault("variables", [])
+        for variable in variables:
+            if variable["name"] == name:
+                changed = variable["value"] != value
+                variable["value"] = value
+                return changed
+        variables.append({"name": name, "value": value})
+        return True
 
     def set_machine_deployment_spec(self, name: str, spec: dict):
         self.obj["spec"]["topology"]["workers"]["machineDeployments"][

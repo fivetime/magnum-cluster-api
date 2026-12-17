@@ -200,7 +200,29 @@ class BaseDriver(driver.Driver):
         if capi_cluster is None:
             return False
 
-        return kcp.is_current(capi_cluster.obj["spec"]["topology"]["version"])
+        if not kcp.is_current(capi_cluster.obj["spec"]["topology"]["version"]):
+            return False
+
+        # NOTE: After a change of the flavor, the status is about the old nodes until
+        #       the topology controller has handed the new one down.
+        if utils.is_control_plane_hosted(cluster):
+            return (kcp.obj["spec"].get("apiServer", {}).get("resources") or {}) == (
+                (capi_cluster.get_variable("hostedControlPlane") or {}).get(
+                    "apiServerResources"
+                )
+                or {}
+            )
+
+        flavor = capi_cluster.get_variable("controlPlaneFlavor")
+        machines = objects.OpenStackMachine.objects(
+            self.k8s_api, namespace="magnum-system"
+        ).filter(
+            selector={
+                "cluster.x-k8s.io/cluster-name": cluster.stack_id,
+                "cluster.x-k8s.io/control-plane": "",
+            },
+        )
+        return all(machine.obj["spec"]["flavor"] == flavor for machine in machines)
 
     def update_cluster_control_plane_status(
         self,
@@ -389,9 +411,12 @@ class BaseDriver(driver.Driver):
         node_count: int,
         nodes_to_remove: list[str],
         nodegroup: magnum_objects.NodeGroup = None,
+        flavor_id: str | None = None,
     ):
         """
         Resize cluster (primarily add or remove nodes).
+
+        With a `flavor_id`, Cluster API replaces the nodes by ones with that flavor.
 
         The cluster object passed to this method is already not in `UPDATE_IN_PROGRESS`
         state and the node group object passed to this method is in `UPDATE_IN_PROGRESS`
@@ -420,7 +445,7 @@ class BaseDriver(driver.Driver):
                     ] = "yes"
                     utils.kube_apply_patch(machine)
 
-        self._update_nodegroup(context, cluster, nodegroup)
+        self._update_nodegroup(context, cluster, nodegroup, flavor_id=flavor_id)
 
     @cluster_lock_wrapper
     def upgrade_cluster(
@@ -699,6 +724,18 @@ class BaseDriver(driver.Driver):
         if node_count % 2 == 0 or node_count < 1:
             raise magnum_exception.MasterNGSizeInvalid(requested_size=node_count)
 
+    def validate_nodegroup_flavor(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        nodegroup: magnum_objects.NodeGroup,
+        flavor_id: str,
+        node_count: int,
+    ):
+        utils.validate_control_plane_flavor(
+            context, cluster, nodegroup, flavor_id, node_count
+        )
+
     def validate_cluster_template_create(
         self, context, cluster_template: magnum_objects.ClusterTemplate
     ):
@@ -942,21 +979,34 @@ class BaseDriver(driver.Driver):
         context,
         cluster: magnum_objects.Cluster,
         nodegroup: magnum_objects.NodeGroup,
+        flavor_id: str | None = None,
     ):
         utils.validate_nodegroup(nodegroup)
 
         cluster_resource = objects.Cluster.for_magnum_cluster(self.k8s_api, cluster)
 
         if nodegroup.role == "master":
-            current_count = cluster_resource.obj["spec"]["topology"]["controlPlane"][
-                "replicas"
-            ]
-            if current_count == nodegroup.node_count:
-                return
+            topology = cluster_resource.obj["spec"]["topology"]
+            changed = topology["controlPlane"]["replicas"] != nodegroup.node_count
+            topology["controlPlane"]["replicas"] = nodegroup.node_count
 
-            cluster_resource.obj["spec"]["topology"]["controlPlane"][
-                "replicas"
-            ] = nodegroup.node_count
+            # NOTE: Only for a request to change it.  Nobody expects that adding a
+            #       node replaces the others, such as after a flavor was renamed.
+            if flavor_id:
+                flavor = utils.lookup_flavor(
+                    clients.get_openstack_api(context), flavor_id
+                )
+                if cluster_resource.set_variable("controlPlaneFlavor", flavor.name):
+                    changed = True
+                if utils.is_control_plane_hosted(
+                    cluster
+                ) and cluster_resource.set_variable(
+                    "hostedControlPlane", utils.get_hosted_control_plane_config(flavor)
+                ):
+                    changed = True
+
+            if not changed:
+                return
         else:
             utils.ensure_worker_server_group(
                 ctx=context, cluster=cluster, node_group=nodegroup

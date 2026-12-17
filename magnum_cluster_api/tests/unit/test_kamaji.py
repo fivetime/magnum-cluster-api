@@ -15,6 +15,7 @@
 import pytest
 from magnum.objects import fields
 from magnum.tests.unit.objects import utils as magnum_test_utils
+from openstack.compute.v2 import flavor as sdk_flavor
 
 from magnum_cluster_api import (
     driver,
@@ -223,9 +224,14 @@ def test_cluster_with_kubeadm_control_plane(capi_cluster):
         ("v1.36.7", {}, 1, "CREATE_IN_PROGRESS"),
     ],
 )
+@pytest.mark.parametrize("same_resources", [True, False])
 def test_hosted_control_plane_status(
-    context, mocker, spec_version, status, observed, expected
+    context, mocker, spec_version, status, observed, expected, same_resources
 ):
+    if not same_resources:
+        # The topology controller did not hand them down yet
+        expected = "CREATE_IN_PROGRESS"
+    api_server_resources = {"limits": {"cpu": "4"}}
     drv = driver.UbuntuDriver()
     drv.k8s_api = mocker.Mock()
     cluster = mocker.Mock(labels=HOSTED)
@@ -233,8 +239,24 @@ def test_hosted_control_plane_status(
         node_count=3, status=fields.ClusterStatus.CREATE_IN_PROGRESS
     )
     mocker.patch(
-        "magnum_cluster_api.objects.Cluster.for_magnum_cluster_or_none"
-    ).return_value.obj = {"spec": {"topology": {"version": "v1.36.7"}}}
+        "magnum_cluster_api.objects.Cluster.for_magnum_cluster_or_none",
+        return_value=objects.Cluster(
+            None,
+            {
+                "spec": {
+                    "topology": {
+                        "version": "v1.36.7",
+                        "variables": [
+                            {
+                                "name": "hostedControlPlane",
+                                "value": {"apiServerResources": api_server_resources},
+                            }
+                        ],
+                    }
+                }
+            },
+        ),
+    )
     control_planes = mocker.patch(
         "magnum_cluster_api.objects.KamajiControlPlane.objects"
     )
@@ -243,7 +265,12 @@ def test_hosted_control_plane_status(
             None,
             {
                 "metadata": {"generation": 2},
-                "spec": {"version": spec_version},
+                "spec": {
+                    "version": spec_version,
+                    "apiServer": {
+                        "resources": api_server_resources if same_resources else {}
+                    },
+                },
                 "status": {
                     "ready": True,
                     "version": "v1.36.7",
@@ -262,3 +289,47 @@ def test_hosted_control_plane_status(
     drv.update_cluster_control_plane_status(context, cluster)
 
     assert cluster.default_ng_master.status == expected
+
+
+@pytest.mark.parametrize(
+    "quantity,expected",
+    [("2", 2), ("0.5", 0.5), ("100m", 0.1), ("512Mi", 2**29), ("1G", 10**9)],
+)
+def test_parse_quantity(quantity, expected):
+    assert float(utils.parse_quantity(quantity)) == expected
+
+
+def test_parse_quantity_invalid():
+    with pytest.raises(ValueError):
+        utils.parse_quantity("2 GB")
+
+
+@pytest.mark.parametrize(
+    "enabled,vcpus,ram,expected",
+    [
+        (False, 4, 8192, ("100m", "512Mi", "2", "2Gi", "1", "512Mi")),
+        (True, 4, 8192, ("200m", "2048Mi", "4000m", "8192Mi", "2000m", "2048Mi")),
+        # Only the memory grows
+        (True, 2, 4096, ("100m", "1024Mi", "2", "4096Mi", "1", "1024Mi")),
+        # The configuration is the minimum
+        (True, 1, 1024, ("100m", "512Mi", "2", "2Gi", "1", "512Mi")),
+    ],
+)
+def test_hosted_control_plane_scales_with_flavor(enabled, vcpus, ram, expected):
+    CONF.set_override("scale_with_master_flavor", enabled, group="kamaji")
+    try:
+        config = utils.get_hosted_control_plane_config(
+            sdk_flavor.Flavor(vcpus=vcpus, ram=ram)
+        )
+    finally:
+        CONF.clear_override("scale_with_master_flavor", group="kamaji")
+
+    api_server = config["apiServerResources"]
+    assert (
+        api_server["requests"]["cpu"],
+        api_server["requests"]["memory"],
+        api_server["limits"]["cpu"],
+        api_server["limits"]["memory"],
+        config["controllerManagerResources"]["limits"]["cpu"],
+        config["schedulerResources"]["limits"]["memory"],
+    ) == expected

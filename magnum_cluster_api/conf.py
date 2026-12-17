@@ -141,6 +141,16 @@ kamaji_opts = [
         default={"cpu": "500m", "memory": "512Mi"},
         help=_("Resource limits of each kube-scheduler."),
     ),
+    cfg.BoolOpt(
+        "scale_with_master_flavor",
+        default=False,
+        help=_(
+            "Give bigger control planes to the clusters with a bigger master flavor. "
+            "The limits of kube-apiserver are the VCPUs and the memory of the flavor, "
+            "and the other requests and limits grow by the same factor. The resources "
+            "in this section are the minimum. By default, they apply to every cluster."
+        ),
+    ),
 ]
 
 
