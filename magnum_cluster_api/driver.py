@@ -15,8 +15,9 @@
 
 from __future__ import annotations
 
+import time
+
 import pykube  # type: ignore
-from heatclient import exc  # type: ignore
 from magnum import objects as magnum_objects  # type: ignore
 from magnum.common import exception as magnum_exception  # type: ignore
 from magnum.conductor import scale_manager  # type: ignore
@@ -47,6 +48,27 @@ def cluster_lock_wrapper(func):
         cluster = args[2]  # Assuming cluster is the second argument
         with sync.ClusterLock(cluster.uuid):
             return func(*args, **kwargs)
+
+    return wrapper
+
+
+# The Cluster of a cluster is also written by Cluster API and by the other
+# conductors, so a write can meet a newer object than the one it started from.
+CONFLICT_RETRIES = 5
+
+
+def retry_on_conflict(func):
+    """Start over, from a fresh read of the Cluster, when a write hits a conflict."""
+
+    def wrapper(*args, **kwargs):
+        for attempt in range(1, CONFLICT_RETRIES + 1):
+            try:
+                return func(*args, **kwargs)
+            except pykube.exceptions.HTTPError as e:
+                if e.code != 409 or attempt == CONFLICT_RETRIES:
+                    raise
+                LOG.info("Conflict in %s, attempt %d", func.__name__, attempt)
+                time.sleep(attempt)
 
     return wrapper
 
@@ -805,6 +827,7 @@ class BaseDriver(driver.Driver):
         utils.validate_nodegroup(nodegroup)
 
     @cluster_lock_wrapper
+    @retry_on_conflict
     def create_nodegroup(
         self,
         context,
@@ -1085,6 +1108,7 @@ class BaseDriver(driver.Driver):
                 machine.delete()
 
     @cluster_lock_wrapper
+    @retry_on_conflict
     def delete_nodegroup(
         self,
         context,
@@ -1114,10 +1138,16 @@ class BaseDriver(driver.Driver):
         try:
             md_index = cluster_resource.get_machine_deployment_index(nodegroup.name)
         except exceptions.MachineDeploymentNotFound:
-            # NOTE(mnaser): The Magnum node group API assumes that the node group is
-            #               gone if we get `exc.HTTPNotFound` so we raise it here to
-            #               let it destroy the node group.
-            raise exc.HTTPNotFound()
+            # NOTE: Such as a node group whose creation failed before it reached
+            #       the cluster.  Magnum takes any error for a failed delete, and
+            #       the node group could then never be removed, so it is reported
+            #       as deleted and the status sync removes it.
+            utils.delete_worker_server_group(
+                ctx=context, cluster=cluster, node_group=nodegroup
+            )
+            nodegroup.status = fields.ClusterStatus.DELETE_COMPLETE
+            nodegroup.save()
+            return
 
         # NOTE: The autoscaler goes with the last node group that it manages.
         if utils.get_node_group_auto_scaling_enabled(

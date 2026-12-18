@@ -19,7 +19,6 @@ import openstack
 import pykube
 import pytest
 import responses
-from heatclient import exc  # type: ignore
 from magnum import objects as magnum_objects  # type: ignore
 from magnum.objects import fields  # type: ignore
 from magnum.tests.unit.objects import utils  # type: ignore
@@ -574,8 +573,10 @@ class TestDriver:
                 ],
             )
 
-            with pytest.raises(exc.HTTPNotFound):
-                ubuntu_driver.delete_nodegroup(context, self.cluster, self.node_group)
+            ubuntu_driver.delete_nodegroup(context, self.cluster, self.node_group)
+
+        # Nothing to remove, and an error would leave it in DELETE_FAILED for good.
+        assert self.node_group.status == fields.ClusterStatus.DELETE_COMPLETE
 
     def test_update_nodegroups_status_delete_complete(
         self, context, ubuntu_driver, requests_mock
@@ -1255,6 +1256,56 @@ def test_delete_nodegroup_removes_autoscaler_with_last_elastic_node_group(
     drv.delete_nodegroup(mocker.Mock(), cluster, node_group)
 
     assert autoscaler.return_value.delete.called is removed
+
+
+def _driver_for_conflicts(mocker, failures):
+    drv = driver.UbuntuDriver()
+    drv.k8s_api = mocker.Mock()
+    drv.rust_driver = mocker.Mock()
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    mocker.patch("magnum_cluster_api.driver.time.sleep")
+    mocker.patch("magnum_cluster_api.utils.validate_nodegroup")
+    mocker.patch("magnum_cluster_api.utils.ensure_worker_server_group")
+    mocker.patch(
+        "magnum_cluster_api.resources.mutate_machine_deployment",
+        return_value={"name": "extra", "variables": {"overrides": []}},
+    )
+    apply = mocker.patch(
+        "magnum_cluster_api.utils.kube_apply_patch",
+        side_effect=[pykube.exceptions.HTTPError(409, "modified")] * failures + [None],
+    )
+    capi_cluster = mocker.patch("magnum_cluster_api.objects.Cluster")
+    capi_cluster.for_magnum_cluster.side_effect = lambda *a: mocker.Mock(
+        obj={
+            "spec": {
+                "topology": {"variables": [], "workers": {"machineDeployments": []}}
+            }
+        }
+    )
+    return drv, apply, capi_cluster
+
+
+def test_create_nodegroup_reads_the_cluster_again_after_a_conflict(mocker):
+    """Two node groups created together must both end up in the cluster."""
+    drv, apply, capi_cluster = _driver_for_conflicts(mocker, failures=2)
+    cluster = mocker.Mock(uuid="cluster-uuid", labels={})
+
+    drv.create_nodegroup(mocker.Mock(), cluster, _node_group(mocker, "extra"))
+
+    assert apply.call_count == 3
+    assert capi_cluster.for_magnum_cluster.call_count == 3
+    written = apply.call_args.args[0].obj["spec"]["topology"]["workers"]
+    assert [md["name"] for md in written["machineDeployments"]] == ["extra"]
+
+
+def test_create_nodegroup_gives_up_after_too_many_conflicts(mocker):
+    drv, apply, _ = _driver_for_conflicts(mocker, failures=driver.CONFLICT_RETRIES)
+    cluster = mocker.Mock(uuid="cluster-uuid", labels={})
+
+    with pytest.raises(pykube.exceptions.HTTPError):
+        drv.create_nodegroup(mocker.Mock(), cluster, _node_group(mocker, "extra"))
+
+    assert apply.call_count == driver.CONFLICT_RETRIES
 
 
 def test_monitor_polls_only_elastic_node_groups(mocker):
