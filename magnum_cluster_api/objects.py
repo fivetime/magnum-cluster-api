@@ -336,6 +336,13 @@ class Cluster(NamespacedAPIObject):
 
         raise exceptions.MachineDeploymentNotFound(name=name)
 
+    def has_machine_deployment(self, name: str) -> bool:
+        try:
+            self.get_machine_deployment_index(name)
+        except exceptions.MachineDeploymentNotFound:
+            return False
+        return True
+
     def get_machine_deployment_spec(self, name: str) -> dict:
         return copy.deepcopy(
             self.obj["spec"]["topology"]["workers"]["machineDeployments"][

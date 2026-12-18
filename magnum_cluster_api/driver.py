@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import functools
 import time
 
 import pykube  # type: ignore
@@ -43,13 +44,30 @@ LOG = logging.getLogger(__name__)
 UPDATE_CONFLICT_RETRIES = 3
 
 
-def cluster_lock_wrapper(func):
-    def wrapper(*args, **kwargs):
-        cluster = args[2]  # Assuming cluster is the second argument
-        with sync.ClusterLock(cluster.uuid):
-            return func(*args, **kwargs)
+# Seconds that an operation on a cluster waits for the ones before it.  Callers
+# are free to send several at once, such as three new node groups, and each holds
+# the lock for some seconds, so the default of 10 failed the last ones.  A lock
+# expires after `sync.ClusterLock.DEFAULT_EXPIRE`, so nothing waits forever.
+OPERATION_LOCK_TIMEOUT = 300
 
-    return wrapper
+
+def _cluster_lock(timeout=None):
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            cluster = args[2]  # Assuming cluster is the second argument
+            with sync.ClusterLock(cluster.uuid, timeout=timeout):
+                return func(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+# For the operations that a user asked for.
+cluster_lock_wrapper = _cluster_lock(OPERATION_LOCK_TIMEOUT)
+# For the periodic tasks, which rather skip a round than queue up.
+cluster_status_lock_wrapper = _cluster_lock()
 
 
 # The Cluster of a cluster is also written by Cluster API and by the other
@@ -60,6 +78,7 @@ CONFLICT_RETRIES = 5
 def retry_on_conflict(func):
     """Start over, from a fresh read of the Cluster, when a write hits a conflict."""
 
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
         for attempt in range(1, CONFLICT_RETRIES + 1):
             try:
@@ -70,6 +89,7 @@ def retry_on_conflict(func):
                 LOG.info("Conflict in %s, attempt %d", func.__name__, attempt)
                 time.sleep(attempt)
 
+    wrapper.retries_on_conflict = True
     return wrapper
 
 
@@ -292,7 +312,7 @@ class BaseDriver(driver.Driver):
 
         return nodegroup
 
-    @cluster_lock_wrapper
+    @cluster_status_lock_wrapper
     def update_cluster_status(
         self, context, cluster: magnum_objects.Cluster, use_admin_ctx: bool = False
     ):
@@ -428,6 +448,7 @@ class BaseDriver(driver.Driver):
         raise NotImplementedError()
 
     @cluster_lock_wrapper
+    @retry_on_conflict
     def resize_cluster(
         self,
         context,
@@ -928,6 +949,14 @@ class BaseDriver(driver.Driver):
                 node_group.save()
                 continue
 
+            # NOTE: Nothing more to tell about a node group that is not in the
+            #       cluster, such as one whose creation failed.  Looking for it
+            #       below raised, and that ended the sync of the whole cluster.
+            if md is None or not cluster_resource.has_machine_deployment(
+                node_group.name
+            ):
+                continue
+
             # Get list of all of the OpenStackMachine objects for this node group
             machines = objects.OpenStackMachine.objects(
                 self.k8s_api, namespace="magnum-system"
@@ -981,6 +1010,7 @@ class BaseDriver(driver.Driver):
         return node_groups
 
     @cluster_lock_wrapper
+    @retry_on_conflict
     def update_nodegroup(
         self,
         context,
@@ -1161,9 +1191,9 @@ class BaseDriver(driver.Driver):
 
         utils.kube_apply_patch(cluster_resource)
 
-    @cluster_lock_wrapper
+    @cluster_status_lock_wrapper
     def get_monitor(self, context, cluster: magnum_objects.Cluster):
-        return monitor.Monitor(context, cluster)
+        return monitor.Monitor(context, cluster, driver=self)
 
     # def rotate_ca_certificate(self, context, cluster):
     #     raise exception.NotSupported(

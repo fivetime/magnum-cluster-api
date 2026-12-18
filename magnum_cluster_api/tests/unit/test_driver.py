@@ -27,7 +27,14 @@ from oslo_serialization import base64, jsonutils  # type: ignore
 from oslo_utils import uuidutils  # type: ignore
 from responses import matchers
 
-from magnum_cluster_api import driver, exceptions, monitor, objects, resources
+from magnum_cluster_api import (
+    driver,
+    exceptions,
+    monitor,
+    objects,
+    resources,
+    sync,
+)
 from magnum_cluster_api import utils as mcapi_utils
 
 
@@ -1306,6 +1313,79 @@ def test_create_nodegroup_gives_up_after_too_many_conflicts(mocker):
         drv.create_nodegroup(mocker.Mock(), cluster, _node_group(mocker, "extra"))
 
     assert apply.call_count == driver.CONFLICT_RETRIES
+
+
+def test_operations_wait_for_the_lock_longer_than_the_status_sync(mocker):
+    """Three node groups created at once queue up, and none may give up."""
+    expire = sync.ClusterLock.DEFAULT_EXPIRE
+    lock = mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    cluster = mocker.Mock(uuid="cluster-uuid")
+
+    driver.cluster_lock_wrapper(lambda *a: None)(None, None, cluster)
+    driver.cluster_status_lock_wrapper(lambda *a: None)(None, None, cluster)
+
+    assert [call.kwargs["timeout"] for call in lock.call_args_list] == [
+        driver.OPERATION_LOCK_TIMEOUT,
+        None,
+    ]
+    assert driver.OPERATION_LOCK_TIMEOUT >= 5 * expire
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["create_nodegroup", "update_nodegroup", "delete_nodegroup", "resize_cluster"],
+)
+def test_operations_on_node_groups_retry_on_conflict(operation):
+    func = getattr(driver.BaseDriver, operation)
+
+    layers = [func]
+    while hasattr(layers[-1], "__wrapped__"):
+        layers.append(layers[-1].__wrapped__)
+
+    assert any(getattr(layer, "retries_on_conflict", False) for layer in layers)
+
+
+def test_status_sync_skips_a_node_group_that_is_not_in_the_cluster(mocker):
+    """One node group whose creation failed must not end the sync of the others."""
+    drv = driver.UbuntuDriver()
+    drv.k8s_api = mocker.Mock()
+    capi_cluster = mocker.patch(
+        "magnum_cluster_api.objects.Cluster"
+    ).for_magnum_cluster_or_none.return_value
+    capi_cluster.obj = {"spec": {"topology": {"version": "v1.37.4"}}}
+    capi_cluster.has_machine_deployment.return_value = False
+    capi_cluster.get_machine_deployment_spec.side_effect = (
+        exceptions.MachineDeploymentNotFound(name="lost")
+    )
+    mocker.patch(
+        "magnum_cluster_api.objects.MachineDeployment.for_node_group_or_none",
+        return_value=None,
+    )
+    lost = _node_group(mocker, "lost", status="CREATE_FAILED")
+    lost.role = "worker"
+    cluster = mocker.Mock(status="UPDATE_FAILED", nodegroups=[lost])
+
+    assert drv.update_nodegroups_status(mocker.Mock(), cluster) == [lost]
+    assert lost.status == "CREATE_FAILED"
+
+
+@pytest.mark.parametrize(
+    "status,synced",
+    [("UPDATE_FAILED", True), ("UPDATE_COMPLETE", False), ("CREATE_FAILED", False)],
+)
+def test_monitor_syncs_node_groups_of_a_cluster_whose_update_failed(
+    mocker, status, synced
+):
+    """Magnum itself stops syncing a cluster that is not in progress."""
+    drv = mocker.Mock()
+    cluster = mocker.Mock(status=status, labels={}, nodegroups=[])
+    context = mocker.Mock()
+
+    monitor.Monitor(context, cluster, driver=drv).poll_nodegroup_status()
+
+    assert drv.update_nodegroups_status.called is synced
+    if synced:
+        drv.update_nodegroups_status.assert_called_once_with(context, cluster)
 
 
 def test_monitor_polls_only_elastic_node_groups(mocker):

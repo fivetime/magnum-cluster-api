@@ -13,6 +13,7 @@
 # under the License.
 
 from magnum.conductor import monitors  # type: ignore
+from magnum.objects import fields  # type: ignore
 from oslo_log import log as logging  # type: ignore
 
 from magnum_cluster_api import clients, objects, utils
@@ -22,6 +23,10 @@ LOG = logging.getLogger(__name__)
 
 
 class Monitor(monitors.MonitorBase):
+    def __init__(self, context, cluster, driver=None):
+        super().__init__(context, cluster)
+        self.driver = driver
+
     def metrics_spec(self):
         pass
 
@@ -44,8 +49,24 @@ class Monitor(monitors.MonitorBase):
             node_group.node_count = md.obj["spec"]["replicas"]
             node_group.save()
 
+    def poll_nodegroup_status(self):
+        """
+        Keep the status of the node groups of a cluster in `UPDATE_FAILED`.
+
+        Magnum syncs the status of the clusters that are in progress only, and one
+        failed operation, on one node group, puts the cluster in `UPDATE_FAILED`.
+        The other node groups then stayed in progress for good, although their
+        nodes were ready, until another operation on the cluster succeeded.
+        """
+        if self.driver is None:
+            return
+        if self.cluster.status != fields.ClusterStatus.UPDATE_FAILED:
+            return
+        self.driver.update_nodegroups_status(self.context, self.cluster)
+
     def poll_health_status(self):
         rust_monitor = utils.tpool_wrap(RustMonitor(self.cluster))
         self.data = rust_monitor.poll_health_status()
 
         self.poll_nodegroup_replicas()
+        self.poll_nodegroup_status()

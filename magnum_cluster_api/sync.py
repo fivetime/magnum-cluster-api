@@ -12,6 +12,8 @@
 # License for the specific language governing permissions and limitations
 # under the License.
 
+from __future__ import annotations
+
 import sherlock  # type: ignore
 
 
@@ -23,14 +25,25 @@ class ClusterLock(sherlock.KubernetesLock):
 
     DEFAULT_EXPIRE: int = 60
 
-    def __init__(self, cluster_id: str, expire: int = DEFAULT_EXPIRE):
+    def __init__(
+        self,
+        cluster_id: str,
+        expire: int = DEFAULT_EXPIRE,
+        timeout: int | None = None,
+    ):
         sherlock.configure(
             backend=sherlock.backends.KUBERNETES,
             retry_interval=1,
         )
 
+        kwargs = {}
+        if timeout is not None:
+            # Seconds to wait for the lock, 10 by default.
+            kwargs["timeout"] = timeout
+
         super().__init__(
             lock_name="cluster-%s" % cluster_id,
             k8s_namespace="magnum-system",
             expire=expire,
+            **kwargs,
         )
