@@ -15,6 +15,8 @@
 from magnum.i18n import _
 from oslo_config import cfg
 
+auto_healing_group = cfg.OptGroup(name="auto_healing", title="Options for auto healing")
+
 auto_scaling_group = cfg.OptGroup(name="auto_scaling", title="Options for auto scaling")
 
 capi_client_group = cfg.OptGroup(
@@ -37,6 +39,20 @@ manila_csi_group = cfg.OptGroup(
 
 proxy_group = cfg.OptGroup(name="proxy", title="Options for Cluster API proxy")
 
+
+auto_healing_opts = [
+    cfg.StrOpt(
+        "evacuation_metadata_key",
+        default="HA_Enabled",
+        help=_(
+            "Nova metadata key that is set to True on the servers of the node "
+            "groups without auto healing, so that Masakari evacuates them when "
+            "their host fails. It must be the ha_enabled_instance_metadata_key "
+            "of Masakari. The servers that Cluster API replaces never get it, "
+            "as both would recover the same server. Nothing is set when empty."
+        ),
+    ),
+]
 
 auto_scaling_opts = [
     cfg.StrOpt(
@@ -235,6 +251,7 @@ common_security_opts = [
 ]
 
 ALL_GROUPS = [
+    auto_healing_group,
     auto_scaling_group,
     capi_client_group,
     freeze_group,
@@ -245,6 +262,7 @@ ALL_GROUPS = [
 ]
 
 ALL_OPTS = [
+    (auto_healing_group, auto_healing_opts),
     (auto_scaling_group, auto_scaling_opts),
     (capi_client_group, capi_client_opts),
     (capi_client_group, common_security_opts),

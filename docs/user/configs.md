@@ -3,6 +3,18 @@
 The Cluster API driver for Magnum extends magnum configuration by adding these
 driver-specific configuration options.
 
+## auto_healing
+Options under this group are used for the node groups without auto healing.
+
+`evacuation_metadata_key`
+
+:   Nova metadata key that is set to `True` on the servers of the node groups with
+    the label `auto_healing_enabled=false`, so that Masakari evacuates them when
+    their host fails. It must be the `ha_enabled_instance_metadata_key` of Masakari.
+    Nothing is set when empty.
+    **Type**: `string`
+    **Default value**: `HA_Enabled`
+
 ## auto_scaling
 Options under this group are used for auto scaling.
 

@@ -314,14 +314,27 @@ def get_server_metadata(
     role: str,
     node_group_name: str,
     labels: dict | None,
+    evacuate: bool = False,
 ) -> list[dict]:
     """Build the Nova metadata of the servers of a node group.
 
     The ``server_metadata`` label, a JSON object of strings, is passed through.
     The ``magnum_`` keys say which cluster and node group a server belongs to,
     so the label cannot set them.
+
+    With ``evacuate``, the servers also ask Masakari to move them off a host
+    that fails.  This is for the servers that Cluster API does not replace:
+    one that both recover would be evacuated while it is being deleted, so the
+    label cannot ask for it either.
     """
     metadata = validate_server_metadata(labels)
+
+    evacuation_key = CONF.auto_healing.evacuation_metadata_key
+    if evacuation_key:
+        metadata.pop(evacuation_key, None)
+        if evacuate:
+            metadata[evacuation_key] = "True"
+
     metadata.update(
         {
             "magnum_cluster_uuid": cluster.uuid,

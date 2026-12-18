@@ -1046,7 +1046,13 @@ def mutate_machine_deployment(
                     {
                         "name": "serverMetadata",
                         "value": utils.get_server_metadata(
-                            cluster, node_group.role, node_group.name, node_group.labels
+                            cluster,
+                            node_group.role,
+                            node_group.name,
+                            node_group.labels,
+                            evacuate=not utils.get_node_group_auto_healing_enabled(
+                                cluster, node_group
+                            ),
                         ),
                     },
                     # NOTE(oleks): Override using MachineDeployment-level variables for node groups

@@ -494,6 +494,58 @@ def test_new_machine_deployment_describes_itself_in_server_metadata(context, moc
 
 
 @pytest.mark.parametrize(
+    "cluster_labels,node_group_labels,evacuated",
+    [
+        ({}, {}, False),
+        ({}, {"auto_healing_enabled": "false"}, True),
+        ({"auto_healing_enabled": "false"}, {}, True),
+        ({"auto_healing_enabled": "false"}, {"auto_healing_enabled": "true"}, False),
+        # Cluster API replaces these servers, so they cannot ask for both.
+        ({}, {"server_metadata": '{"HA_Enabled": "True"}'}, False),
+        (
+            {},
+            {
+                "auto_healing_enabled": "false",
+                "server_metadata": '{"HA_Enabled": "False"}',
+            },
+            True,
+        ),
+    ],
+)
+def test_machine_deployment_without_healing_is_evacuated(
+    context, mocker, cluster_labels, node_group_labels, evacuated
+):
+    """Masakari and Cluster API must never both recover the same server."""
+    cluster = utils.get_test_cluster(context, labels=cluster_labels)
+    node_group = utils.get_test_nodegroup(context, labels=node_group_labels)
+    _patch_new_machine_deployment_dependencies(mocker)
+
+    md = resources.mutate_machine_deployment(context, cluster, node_group)
+
+    variables = {v["name"]: v["value"] for v in md["variables"]["overrides"]}
+    metadata = {item["key"]: item["value"] for item in variables["serverMetadata"]}
+    assert md["machineHealthCheck"] == {"enable": not evacuated}
+    assert metadata.get("HA_Enabled") == ("True" if evacuated else None)
+
+
+def test_machine_deployment_evacuation_key_is_configurable(context, mocker):
+    cluster = utils.get_test_cluster(context, labels={})
+    node_group = utils.get_test_nodegroup(
+        context, labels={"auto_healing_enabled": "false"}
+    )
+    _patch_new_machine_deployment_dependencies(mocker)
+
+    resources.CONF.set_override("evacuation_metadata_key", "", group="auto_healing")
+    try:
+        md = resources.mutate_machine_deployment(context, cluster, node_group)
+    finally:
+        resources.CONF.clear_override("evacuation_metadata_key", group="auto_healing")
+
+    variables = {v["name"]: v["value"] for v in md["variables"]["overrides"]}
+    assert "HA_Enabled" not in {i["key"] for i in variables["serverMetadata"]}
+
+
+@pytest.mark.parametrize(
     "cluster_labels,node_group_labels,heals",
     [
         ({}, {}, True),
@@ -517,7 +569,7 @@ def test_machine_deployment_heals_per_node_group(
 
 def test_machine_deployment_keeps_health_check_on_update(context, mocker):
     """The label of a cluster that changed must not reach an existing node group."""
-    cluster = utils.get_test_cluster(context)
+    cluster = utils.get_test_cluster(context, labels={})
     node_group = utils.get_test_nodegroup(
         context, labels={"auto_healing_enabled": "false"}
     )

@@ -278,6 +278,12 @@ is often accomplished by deploying a driver on each node.
    cannot be changed later.  A node of such a node group that is not ready stays
    until it comes back or is removed by hand.
 
+   The servers of such a node group carry the Nova metadata `HA_Enabled=True`, so
+   that Masakari, where the cloud runs it, evacuates them when their host fails:
+   the node comes back on another host with the same system disk, addresses and
+   volumes.  The servers that Cluster API replaces never carry it, as a server must
+   not be evacuated while it is being replaced.
+
    Default value: `true`
 
 * `auto_scaling_enabled`
@@ -414,7 +420,8 @@ is often accomplished by deploying a driver on each node.
     such as `{"cost-center": "42"}`. Controlplane servers use the cluster label
     while other servers use the label of their node group. Keys starting with
     `magnum_` are reserved: every server gets `magnum_cluster_uuid`,
-    `magnum_nodegroup` and `magnum_role`.
+    `magnum_nodegroup` and `magnum_role`. So is `HA_Enabled`, which follows
+    `auto_healing_enabled`.
 
    Default value: ``
 
